@@ -1,0 +1,21 @@
+# Windows builds
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exp
+.vs/
+
+# Local accounts, browser sessions and diagnostics
+.epic-giveaway-profiles/
+EBWebView/
+*.sqlite*
+*.db
+*.db-*
+*.log
+check.json
+.env*
+*.pem
+*.key
+node_modules/

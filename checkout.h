@@ -1,0 +1,130 @@
+#pragma once
+// WebView2 evaluates these only inside the store page and its checkout frames.
+const char* productScript=R"JS(
+(g,allowGet,dob,allowRemembered)=>{
+ if(allowRemembered&&location.origin==='https://www.epicgames.com'&&location.pathname==='/id/login/switch-account'){
+   const choices=[...document.querySelectorAll('[id^="account-"]')].filter(n=>/^account-[0-9a-f]{32}$/i.test(n.id)&&n.getClientRects().length);
+   if(choices.length===1&&!choices[0].disabled&&/^account-[0-9a-f]{32}$/i.test(choices[0].id)&&document.getElementById('use-different-account')){
+     choices[0].click();return 'remembered';
+   }
+ }
+ if(location.origin==='https://www.epicgames.com' && location.pathname.startsWith('/id/'))return 'login';
+ if(location.origin!=='https://store.epicgames.com')return 'wait';
+ const nav=document.querySelector('egs-navigation');
+ const signed=nav?.getAttribute('isloggedin')==='true'||nav?.shadowRoot?.querySelector('[aria-label="Account menu"]')||document.querySelector('[aria-label="Account menu"]');
+ const guest=!signed&&(nav?.getAttribute('isloggedin')==='false'||nav?.shadowRoot?.querySelector('a[href*="/id/login"]')||/\bsign in\b/i.test(nav?.shadowRoot?.textContent?.replace(/<[^>]+>/g,'')||''));
+ const path=location.pathname.replace(/^\/[a-z]{2}(-[a-z]{2})?(?=\/)/i,'').replace(/\/$/,'');
+ if(!g.slug||path!==g.path)return signed?'signed':guest?'guest':'wait';
+ if(/enter your date of birth|verify your age/i.test(document.body?.innerText||'')){
+   if(!dob||Date.now()>=g.end*1000)return 'age';
+   const visible=n=>n.getClientRects().length&&getComputedStyle(n).visibility==='visible';
+   const dialogs=[...document.querySelectorAll('dialog,[role="dialog"]')].filter(n=>visible(n)&&/enter your date of birth to continue/i.test(n.innerText));
+   if(dialogs.length!==1)return 'age-dialog';
+   const dialog=dialogs[0];
+   if(dialog.dataset.verifiedOnce||Number(dialog.dataset.ageSteps||0)>=14)return 'age-manual';
+   dialog.dataset.ageSteps=String(Number(dialog.dataset.ageSteps||0)+1);
+   const fields=[...dialog.querySelectorAll('[role="combobox"],select')].filter(visible);
+   if(fields.length!==3)return 'age-fields';
+   const [year,month,day]=dob.split('-');
+   const press=n=>{
+     n.scrollIntoView({block:'nearest'});
+     const r=n.getBoundingClientRect();
+     const init={bubbles:true,cancelable:true,view:window,clientX:r.left+r.width/2,clientY:r.top+r.height/2,pointerType:'mouse',pointerId:1,isPrimary:true};
+     for(const type of ['pointerdown','mousedown','pointerup','mouseup','click']){
+       if(!n.isConnected)break;
+       const EventType=type.startsWith('pointer')?PointerEvent:MouseEvent;
+       n.dispatchEvent(new EventType(type,{...init,buttons:type.endsWith('down')?1:0}));
+     }
+   };
+   for(const [i,target] of [month,day,year].entries()){
+     const field=fields[i], name=['Month','Day','Year'][i];
+     const label=field.getAttribute('aria-label');
+     if(label&&!label.toLowerCase().includes(name.toLowerCase()))return 'age-manual';
+     const current=(field.value||field.innerText||'').trim();
+     if(Number(current)===Number(target))continue;
+     if(current&&!/^(mm|dd|yyyy|month|day|year)$/i.test(current))return 'age-manual';
+     const options=[...document.querySelectorAll('[role="option"]')].filter(visible);
+     if(options.length){
+       if(field.getAttribute('aria-expanded')==='false')return 'age-manual';
+       const match=options.filter(n=>Number(n.innerText.trim())===Number(target));
+       if(match.length!==1)return 'age-option';
+       press(match[0]);return 'age-selected';
+     }
+     field.focus();
+     if(Number(dialog.dataset.ageSteps)%2)press(field);
+     else for(const type of ['keydown','keyup'])field.dispatchEvent(new KeyboardEvent(type,{key:'ArrowDown',code:'ArrowDown',bubbles:true,cancelable:true}));
+     return 'age-open';
+   }
+   const submit=[...dialog.querySelectorAll('button')].filter(b=>visible(b)&&/^continue$/i.test(b.innerText.trim())&&!b.disabled&&b.getAttribute('aria-disabled')!=='true');
+   if(submit.length!==1)return 'age-button';
+   dialog.dataset.verifiedOnce='1';
+   submit[0].click();return 'age-sent';
+ }
+ if(/confirm your account/i.test(document.body?.innerText||''))return 'confirm';
+ const clean=s=>s.replace(/\s+/g,' ').trim().toLowerCase();
+ const main=document.querySelector('#main-focus,main');
+ const matchesTitle=main&&[...main.querySelectorAll('h1,h2')].some(h=>clean(h.innerText)===clean(g.title));
+ const caption=b=>clean(b.innerText||b.getAttribute('aria-label')||'');
+ const buttons=[...document.querySelectorAll('button[data-testid="purchase-cta-button"],#main-focus button,main button')]
+   .filter(b=>b.getClientRects().length&&(matchesTitle||b.matches('[data-testid="purchase-cta-button"]'))&&['get','in library'].includes(caption(b)));
+ const label=buttons.length?caption(buttons[0]):'';
+ if(buttons.length===1&&label==='in library')return 'owned';
+ if(!allowGet&&/thanks for your order/i.test(document.body?.innerText||''))return 'receipt';
+ if(document.querySelector('#webPurchaseContainer iframe,iframe[src*="/purchase"],iframe[src*="/checkout"],iframe[title="Checkout"]'))return 'checkout';
+ if(allowGet&&buttons.length===1&&label==='get'&&!buttons[0].disabled&&Date.now()<g.end*1000){
+   buttons[0].click();return 'opened';
+ }
+ if(guest)return 'guest';
+ if(!signed)return 'wait';
+ return 'product';
+}
+)JS";
+const char* paymentScript=R"JS(
+(g,submit,consent)=>{
+ const store=location.origin==='https://store.epicgames.com'&&/^\/checkout\/?$/.test(location.pathname);
+ if(!store&&(!/^https:\/\/payment-website(?:-pci)?\.(?:ol\.)?epicgames\.com$/.test(location.origin)||
+    !/^\/purchase(?:\/|$)/.test(location.pathname)))return 'wait';
+ const visible=n=>n.getClientRects().length&&getComputedStyle(n).visibility==='visible';
+ const clean=s=>s.replace(/\s+/g,' ').trim().toLowerCase();
+ const nodes=[...document.querySelectorAll('h1,h2,h3,h4,h5,div,p,span,td,th,strong')].filter(visible);
+ const text=n=>clean(n.innerText);
+ if(/confirm your account/i.test(document.body?.innerText||''))return 'confirm';
+ if(nodes.some(n=>/^thanks for your order!?$/.test(text(n))))return 'receipt';
+ const zero=/^(?:free|(?:[a-z]{3}\s*)?(?:us\$|ca\$|au\$|r\$|[$₹€£¥₩₽₺₴₫₱₪]|rp|rs\.?|zł)?\s*0(?:[.,]0{1,2})?\s*(?:[a-z]{3}|[$₹€£¥₩₽₺₴₫₱₪]|zł)?)$/i;
+ if(store){
+   if(!/^#\/free-checkout\/?$/.test(location.hash))return 'review';
+   const lines=document.body.innerText.split(/\n/).map(clean).filter(Boolean);
+   const title=clean(g.title), index=lines.indexOf(title);
+   if(index<0||index!==lines.lastIndexOf(title))return 'check-title';
+   const price=lines[index+1]||'';
+   if(!zero.test(price)||!lines[index+2]?.startsWith('this is free. add it to your library to get started.'))return 'check-price';
+   if(lines.some((s,i)=>i!==index+1&&i!==index&&/(?:[₹$€£¥₩₽₺₴₫₱₪]|\d[.,]\d\d\b|^total\b|^you pay\b|subscription|recurring)/i.test(s)))return 'check-total';
+   const terms=lines.join(' ').replace(/[‘’“”"]/g,"'").replace(/\s+\./g,'.');
+   if(!consent||!terms.endsWith("by selecting 'add to library', you certify that you are over 18, are authorized to use this payment method, and agree to the end user license agreement.")||
+      ![...document.querySelectorAll('a')].some(a=>visible(a)&&/^https:\/\/www\.epicgames\.com\/store\/eula(?:\?lang=en-US)?$/.test(a.href)))return 'check-terms';
+   const add=[...document.querySelectorAll('button')].filter(b=>visible(b)&&text(b)==='add to library'&&!b.disabled&&b.getAttribute('aria-disabled')!=='true');
+   if(add.length!==1||Date.now()>=g.end*1000)return 'review';
+   if(!submit)return 'ready';
+   add[0].click();return 'sent';
+ }
+ if(!nodes.some(n=>text(n)==='order summary')||!nodes.some(n=>text(n)===clean(g.title)))return 'review';
+ for(const label of ['total','you pay']){
+   const prefix=new RegExp('^'+label+'(?=[:\\s0-9₹$€£¥]|$)\\s*:?\\s*');
+   const matches=nodes.filter(n=>prefix.test(text(n)));
+   if(!matches.length&&label==='you pay')continue;
+   const inner=matches.filter(n=>!matches.some(m=>m!==n&&n.contains(m)));
+   if(inner.length!==1)return 'review';
+   let amount='',row=inner[0];
+   for(let i=0;i<4&&row;i++,row=row.parentElement){
+     if(!prefix.test(text(row)))break;
+     amount=text(row).replace(prefix,'');
+     if(amount)break;
+   }
+   if(!zero.test(amount))return 'review';
+ }
+ const buttons=[...document.querySelectorAll('button')].filter(n=>visible(n)&&text(n)==='place order'&&!n.disabled&&n.getAttribute('aria-disabled')!=='true'&&!n.querySelector('.payment-loading--loading'));
+ if(buttons.length!==1||Date.now()>=g.end*1000)return 'review';
+ if(!submit)return 'ready';
+ buttons[0].click();return 'sent';
+}
+)JS";

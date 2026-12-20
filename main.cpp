@@ -125,7 +125,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR arg,int){
         }
         auto mutex=CreateMutexW(nullptr,FALSE,L"Local\\EpicGiveawayWatcherNative");
         if(mutex&&GetLastError()==ERROR_ALREADY_EXISTS){
-            auto existing=FindWindowW(windowClass,L"Epic Giveaway Watcher");
+            auto existing=FindWindowW(windowClass,L"Epic Freebie Grabber");
             if(existing){ShowWindow(existing,SW_RESTORE);SetForegroundWindow(existing);}
             return 0;
         }
@@ -135,7 +135,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR arg,int){
         cls.hInstance=instance;cls.lpszClassName=windowClass;cls.lpfnWndProc=dispatch;
         cls.hCursor=LoadCursor(nullptr,IDC_ARROW);
         RegisterClassW(&cls);
-        mainWindow=CreateWindowW(windowClass,L"Epic Giveaway Watcher",WS_OVERLAPPEDWINDOW,
+        mainWindow=CreateWindowW(windowClass,L"Epic Freebie Grabber",WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,CW_USEDEFAULT,1020,680,nullptr,nullptr,instance,nullptr);
         auto& main=windows[mainWindow]=make_shared<Session>();
         main->hwnd=mainWindow;
@@ -154,7 +154,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR arg,int){
         CoUninitialize();
         return 0;
     }catch(exception& e){
-        MessageBoxW(nullptr,wide(e.what()).c_str(),L"Epic Watcher",MB_OK|MB_ICONERROR);
+        MessageBoxW(nullptr,wide(e.what()).c_str(),L"Epic Freebie Grabber",MB_OK|MB_ICONERROR);
         return 1;
     }
 }

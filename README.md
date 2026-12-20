@@ -1,6 +1,6 @@
-# Epic Giveaway Watcher
+# Epic Freebie Grabber
 
-A Windows app that watches the Epic Games Store for limited-time giveaways and claims free games on the accounts you choose.
+**Auto-claim free games on the Epic Games Store.** Track mystery game countdowns, switch between accounts and see what each one claimed, all in one Windows app.
 
 Mystery games are easy to miss. You see a countdown, close the store, and by the time you check again the next game has taken its place. Leave the watcher running and it checks the catalog when the timer runs out. Once Epic lists the game as free, the watcher opens its store page, checks the price at checkout and looks for **In Library** before recording the claim.
 
@@ -26,8 +26,8 @@ You'll need 64-bit Windows, PowerShell 7, Visual Studio Build Tools with the MSV
 In PowerShell, run
 
 ```powershell
-git clone https://github.com/otter-supremacy/epic-giveaway-watcher.git
-cd epic-giveaway-watcher
+git clone https://github.com/otter-supremacy/epic-freebie-grabber.git
+cd epic-freebie-grabber
 pwsh -NoProfile -File .\build.ps1
 .\EpicWatcher.exe
 ```

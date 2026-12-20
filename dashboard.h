@@ -21,7 +21,7 @@ input[type=checkbox]{accent-color:#b7e899;width:16px;height:16px;vertical-align:
 #status{overflow-wrap:anywhere;margin-top:14px;color:#d2e8bc}
 dialog{background:#202922;color:#edf6ee;border:1px solid #526056;border-radius:10px;padding:25px;width:340px}dialog::backdrop{background:#0009}
 </style>
-<header><div><h1>Epic Giveaway Watcher</h1><p id="poll">Checking Epic’s catalog…</p></div><button id="refresh">Check now</button></header>
+<header><div><h1>Epic Freebie Grabber</h1><p id="poll">Checking Epic’s catalog…</p></div><button id="refresh">Check now</button></header>
 <main><aside><h2>Accounts</h2><div id="accounts"></div><button id="add">Add account</button>
 <div id="settings"><button id="login">Sign in to Epic</button><label><input id="auto" type="checkbox"> Auto-claim free games</label><p id="status"></p></div></aside>
 <div><section><h2>Free now</h2><div class="line">Mystery game<span id="timer"></span></div><div id="games"></div></section>

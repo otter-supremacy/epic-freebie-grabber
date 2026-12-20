@@ -323,7 +323,7 @@ void setup(Session& s){
 
 void openView(Session& session,filesystem::path folder){
     auto failure=[&session](){
-        if(session.hwnd==mainWindow)MessageBoxW(mainWindow,L"Could not start WebView2.",L"Epic Watcher",MB_OK);
+        if(session.hwnd==mainWindow)MessageBoxW(mainWindow,L"Could not start WebView2.",L"Epic Freebie Grabber",MB_OK);
         if(session.automatic)session.recover();
         else session.finish("WebView2 could not open this profile.");
     };

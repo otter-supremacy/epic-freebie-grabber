@@ -2,6 +2,25 @@
 #include "dashboard.h"
 #include "checkout.h"
 
+enum class GuestStep {wait, login, reload, retry};
+struct StoreLogin {
+    int guests=0;
+    bool redirected=false, reloaded=false;
+    GuestStep guest(){
+        if(++guests<(redirected?12:6))return GuestStep::wait;
+        guests=0;
+        if(!redirected){redirected=true;return GuestStep::login;}
+        if(!reloaded){reloaded=true;return GuestStep::reload;}
+        return GuestStep::retry;
+    }
+};
+enum class Recovery {wait, reload, retry, verify, attention};
+// Prompts that belong to the account owner must survive network timeouts.
+bool needsInput(const wstring& page,const wstring& payment){
+    return page==L"\"security\""||page==L"\"denied\""||page==L"\"confirm\""||
+        page==L"\"login\""||page.starts_with(L"\"age")||
+        payment==L"\"check-terms\""||payment==L"\"confirm\""||payment==L"\"security\"";
+}
 struct Session : enable_shared_from_this<Session> {
     string account;
     Json game;
@@ -10,20 +29,79 @@ struct Session : enable_shared_from_this<Session> {
     ComPtr<ICoreWebView2> view;
     vector<ComPtr<ICoreWebView2Frame2>> frames;
     bool busy=false, opened=false, submitted=false, auth=false, closed=false;
-    bool redirected=false, checking=true, remembered=false;
+    bool checking=true, remembered=false;
+    StoreLogin login;
     bool automatic=false, verifyOnly=false, consent=false;
-    time_t sentAt=0;
-    int guests=0, attempts=0, returns=0;
+    bool storeLoginTried=false, refreshed=false;
+    int httpStatus=0, webError=0;
+    string loadReason()const{
+        if(httpStatus>=400)return "Epic returned HTTP "+to_string(httpStatus);
+        if(webError)return "Epic connection failed (WebView2 error "+to_string(webError)+")";
+        if(!view)return "The browser profile could not open";
+        if(last==L"\"guest\"")return "Epic did not restore the saved sign-in";
+        if(opened||attempts)return "Checkout did not open";
+        if(last==L"\"product\"")return "Epic did not show an available Get button";
+        return checking?"Epic sign-in page timed out":"Game page timed out";
+    }
+    bool canStartStoreLogin()const{
+        return !checking&&login.redirected&&login.reloaded&&login.guests>=5&&
+            !storeLoginTried&&!opened&&!auth&&!submitted&&!verifyOnly&&paymentState.empty();
+    }
+    time_t sentAt=0,scriptStarted=0;
+    bool attention=false;
+    Recovery recovery(time_t now)const{
+        if(!automatic&&game.empty())return Recovery::wait;
+        if(needsInput(last,paymentState))return Recovery::wait;
+        if(submitted&&!verifyOnly)
+            return now-sentAt>=90?Recovery::verify:Recovery::wait;
+        if(!automatic)return Recovery::wait;
+        if(busy)return now-scriptStarted>=35?Recovery::retry:Recovery::wait;
+        auto elapsed=now-started;
+        if(elapsed<0)return Recovery::retry;
+        if(httpStatus==429)return Recovery::retry;
+        if(httpStatus==403||httpStatus==401)return elapsed>=12?Recovery::attention:Recovery::wait;
+        if(webError||httpStatus>=500)return elapsed>=10?Recovery::retry:Recovery::wait;
+        if(verifyOnly)return elapsed>=45?Recovery::retry:Recovery::wait;
+        if(opened){
+            if(paymentState==L"\"ready\"")return Recovery::wait;
+            if(elapsed<65)return Recovery::wait;
+            if(!paymentState.empty()&&paymentState!=L"\"review\"")return Recovery::attention;
+            return Recovery::retry;
+        }
+        if(elapsed>=60)return Recovery::retry;
+        if(view&&!auth&&!refreshed&&last==L"\"wait\""&&elapsed>=20)return Recovery::reload;
+        return Recovery::wait;
+    }
+    int attempts=0, returns=0;
+    unsigned navigation=0;
     wstring last, paymentState;
+    string tag;
+    void trace(const string& event)const{
+        ofstream(home/L".epic-watcher.log",ios::app)<<time(nullptr)<<" "<<tag<<" "
+            <<field(game,"slug")<<" "<<event<<endl;
+    }
     string birth="null";
     time_t started=time(nullptr);
     void show(string reason);
     void progress(string reason);
-    void recover();
+    void recover(string reason={});
     void verify();
-    void navigate(string url){
+    bool canGet()const{
+        return last==L"\"product\""&&!verifyOnly&&!auth&&!opened&&!submitted&&attempts<2;
+    }
+    void resetAfterLogin(){
+        auth=opened=false;
+        attempts=0;
+        paymentState.clear();
         started=time(nullptr);
+    }
+    void navigate(string url){
+        ++navigation;
+        started=time(nullptr);
+        httpStatus=webError=0;
         frames.clear();
+        paymentState.clear();
+        last.clear();
         if(FAILED(view->Navigate(wide(url).c_str())))recover();
     }
     void finish(string reason);
@@ -38,8 +116,16 @@ map<string,string> statuses;
 map<string,future<Json>> requests;
 map<pair<string,string>,time_t> retry;
 map<pair<string,string>,unsigned> failures;
+bool verifyCurrent=false;
+set<string> verifiedProfiles;
 int retrySeconds(unsigned failuresSoFar){
-    return min(900,30 << min(failuresSoFar,5u));
+    return min(300,15 << min(failuresSoFar,5u));
+}
+time_t nextAttempt(time_t now,time_t end,unsigned count,bool throttled){
+    int delay=retrySeconds(count);
+    if(throttled)delay=max(delay,120);
+    else if(end-now<delay*2)delay=max(15,int((end-now)/2));
+    return min(end,now+delay);
 }
 Json catalog=Json::object();
 string message="Checking Epic’s catalog…";
@@ -60,10 +146,18 @@ void render(){
         for(auto& c:sql("SELECT c.slug,coalesce(d.title,c.slug),coalesce(d.mystery,0) FROM claims c LEFT JOIN claim_details d USING(account,slug) WHERE c.account=? ORDER BY c.rowid DESC",{a[0]}))
             history.push_back({{"slug",c[0]},{"title",c[1]},{"mystery",c[2]=="1"}});
         auto job=jobs[a[0]];
+        auto status=statuses[a[0]];
+        if(status.empty()&&a[2]=="1"&&catalog.contains(a[1])&&!catalog[a[1]].contains("error"))
+            status="Watching for the next giveaway.";
+        time_t due=0;
+        if(!job&&a[2]=="1")for(auto& [key,when]:retry)
+            if(key.first==a[0]&&when>time(nullptr)&&(!due||when<due))due=when;
         profiles.push_back({{"name",a[0]},{"country",a[1]},{"auto",a[2]=="1"},{"claims",history},
-            {"status",statuses[a[0]]},{"busy",job!=nullptr},{"job",job?field(job->game,"slug"):""}});
+            {"retryAt",due},{"attention",job&&job->attention},
+            {"status",status},{"busy",job!=nullptr},{"job",job?field(job->game,"slug"):""}});
     }
-    Json data={{"accounts",profiles},{"catalog",catalog},{"message",message}};
+    Json data={{"accounts",profiles},{"catalog",catalog},{"message",message},
+        {"startup",startsWithWindows()},{"tray",trayReady}};
     main.view->PostWebMessageAsJson(wide(data.dump()).c_str());
     changed=false;
 }
@@ -72,6 +166,7 @@ void Session::progress(string reason){
 }
 void Session::show(string reason){
     if(closed)return;
+    if(!attention){attention=true;changed=true;}
     if(statuses[account]!=reason){statuses[account]=reason;changed=true;}
     if(!IsWindowVisible(hwnd))ShowWindow(hwnd,SW_SHOW);
 }
@@ -82,28 +177,41 @@ void Session::finish(string reason){
     PostMessage(hwnd,WM_CLOSE,0,0);
     changed=true;
 }
-void Session::recover(){
+void Session::recover(string reason){
     if(closed)return;
-    if(!automatic||submitted||verifyOnly||opened||auth){
-        show("Check the Epic window. Automatic retries are paused.");
+    if(!automatic||game.empty()){
+        show(reason.empty()?loadReason()+". Check the Epic window.":reason);
         return;
     }
     auto key=make_pair(account,field(game,"slug"));
-    auto delay=retrySeconds(failures[key]++);
-    retry[key]=time(nullptr)+delay;
-    finish("Store load failed. Retrying in "+to_string(delay)+" seconds.");
+    auto now=time(nullptr);
+    auto due=nextAttempt(now,game.at("end").get<time_t>(),failures[key]++,httpStatus==429);
+    retry[key]=due;
+    if(submitted||verifyOnly)reason="Waiting for Epic to confirm library ownership";
+    else if(reason.empty())reason=loadReason();
+    trace(reason+"; retry in "+to_string(due-now)+"s");
+    finish(reason+".");
 }
 void Session::verify(){
     if(closed||verifyOnly||!submitted)return;
     verifyOnly=true;
     opened=false;
+    busy=false;
+    auth=false;
+    submitted=false; // The database reservation and verifyOnly still prohibit checkout.
+    returns=0;
+    login={};
     progress("Checking library ownership with Epic…");
     navigate("https://store.epicgames.com"+field(game,"path")+"?lang=en-US");
 }
 void Session::owned(){
     try {
         record(account,game);
-        finish(field(game,"title")+" is in your library.");
+        if(verifyCurrent)verifiedProfiles.insert(account);
+        const auto key=make_pair(account,field(game,"slug"));
+        retry.erase(key);failures.erase(key);
+        trace(sentAt?"submitted and verified":"ownership verified");
+        finish(field(game,"title")+(sentAt?" claimed and verified.":" is in your library."));
     } catch(exception& e){show(e.what());}
 }
 void Session::inspectPayment(){
@@ -112,20 +220,26 @@ void Session::inspectPayment(){
     for(auto frame:frames){
         frame->ExecuteScript(source.c_str(),Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
             [this,frame,keep=shared_from_this()](HRESULT hr,LPCWSTR value)->HRESULT{
-                if(closed||FAILED(hr)||!value)return S_OK;
+                if(closed||FAILED(hr)||!value||!opened||auth||verifyOnly||
+                   find(frames.begin(),frames.end(),frame)==frames.end())return S_OK;
                 wstring state=value;
-                if(state!=L"\"wait\""&&state!=paymentState&&state.size()<32){
+                if(state!=L"\"wait\""&&state!=L"null"&&state!=paymentState&&state.size()<32){
                     paymentState=state;
-                    ofstream(home/L".epic-watcher.log",ios::app)<<time(nullptr)<<" checkout "<<utf8(state)<<endl;
+                    trace("checkout "+utf8(state));
                 }
                 if(state==L"\"confirm\"")show("Confirm your account in Epic to continue checkout.");
+                if(state==L"\"security\"")show("Complete Epic’s security check to continue checkout.");
                 if(state==L"\"check-terms\"")show("Review the terms in Epic. Automatic confirmation is paused.");
                 if(state==L"\"receipt\""){verify();return S_OK;}
                 if(state==L"\"ready\""&&!submitted&&!verifyOnly&&opened&&!auth&&time(nullptr)<game.at("end").get<time_t>()){
                     try{
+                        if(automatic&&sql("SELECT 1 FROM automatic_claims WHERE account=?",{account}).empty()){
+                            finish("Auto-claim paused.");return S_OK;
+                        }
                         if(!reserveOrder(account,game,time(nullptr))){
-                            verifyOnly=true;
-                            show("An order is pending. Check your library in Epic.");
+                            verifyOnly=true;opened=false;
+                            progress("Checking library ownership with Epic…");
+                            navigate("https://store.epicgames.com"+field(game,"path")+"?lang=en-US");
                             return S_OK;
                         }
                     }catch(const exception& e){show(e.what());return S_OK;}
@@ -133,13 +247,24 @@ void Session::inspectPayment(){
                     sentAt=started=time(nullptr);
                     progress("Waiting for Epic to confirm the order…");
                     auto script=wide("("+string(paymentScript)+")("+game.dump()+",true,"+(consent?"true":"false")+")");
-                    frame->ExecuteScript(script.c_str(),Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+                    auto dispatchResult=frame->ExecuteScript(script.c_str(),Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
                         [this,keep=shared_from_this()](HRESULT result,LPCWSTR response)->HRESULT{
-                            if(FAILED(result)||!response||wstring(response)!=L"\"sent\"")
-                                show("Check the order in Epic. Submission was not confirmed.");
-                            else ofstream(home/L".epic-watcher.log",ios::app)<<time(nullptr)<<" checkout sent"<<endl;
+                            if(closed)return S_OK;
+                            if(SUCCEEDED(result)&&response&&wstring(response)==L"\"sent\""){
+                                trace("checkout sent");
+                            }else{
+                                trace("checkout unconfirmed");
+                                progress("Waiting for library confirmation. No second order will be sent.");
+                            }
                             return S_OK;
                         }).Get());
+                    if(FAILED(dispatchResult)){
+                        try{
+                            releaseUnsent(account,game);
+                            submitted=false;sentAt=0;
+                            recover("Checkout closed before the order was sent");
+                        }catch(const exception& e){show(e.what());}
+                    }
                 }
                 return S_OK;
             }).Get());
@@ -147,35 +272,53 @@ void Session::inspectPayment(){
 }
 void Session::poll(){
     if(closed)return;
-    const auto elapsed=time(nullptr)-started;
-    if(!game.empty()&&time(nullptr)>=game.at("end").get<time_t>()){
+    const auto now=time(nullptr);
+    if(!game.empty()&&now>=game.at("end").get<time_t>()){
         finish(submitted||verifyOnly?"Giveaway ended. Check Epic’s library for the order.":"Giveaway ended.");
         return;
     }
-    if(automatic&&!opened&&!auth&&!verifyOnly&&!submitted&&elapsed>45&&
-       (!view||busy||last.empty()||last==L"\"wait\""||last==L"null"||last==L"\"product\"")){
+    switch(recovery(now)){
+    case Recovery::verify:
+        trace("confirmation timed out; checking ownership only");
+        verify();return;
+    case Recovery::retry:
         recover();return;
+    case Recovery::attention:
+        show(httpStatus==401||httpStatus==403?"Review the Epic sign-in window.":"Check the title, price and terms shown by Epic.");
+        break;
+    case Recovery::reload:
+        refreshed=true;
+        trace(checking?"reloading sign-in page":"reloading game page");
+        progress("Epic is slow to respond. Reloading the page…");
+        started=time(nullptr);
+        frames.clear();
+        if(FAILED(view->Reload()))recover();
+        return;
+    case Recovery::wait:break;
     }
     if(busy||!view)return;
-    if(submitted&&!verifyOnly&&time(nullptr)-sentAt>90){
-        show("Order unconfirmed. Check Epic before closing this window.");
-    }
-    if(time(nullptr)-started>25&&!IsWindowVisible(hwnd))
-        show("Epic needs attention. Check the store window.");
-    auto source=wide("("+string(productScript)+")("+game.dump()+","+(!verifyOnly&&!auth&&!opened&&!submitted&&attempts<2?"true":"false")+","+
-        (last.starts_with(L"\"age")&&!submitted?birth:"null")+","+(!remembered&&!submitted&&!game.empty()?"true":"false")+")");
-    busy=true;
+    auto source=wide("("+string(productScript)+")("+game.dump()+","+(canGet()?"true":"false")+","+
+        (last.starts_with(L"\"age")&&!submitted?birth:"null")+","+(!remembered&&!submitted&&!game.empty()?"true":"false")+","+
+        (canStartStoreLogin()?"true":"false")+")");
+    busy=true;scriptStarted=now;
     auto hr=view->ExecuteScript(source.c_str(),Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
-        [this,keep=shared_from_this()](HRESULT result,LPCWSTR value)->HRESULT{
+        [this,keep=shared_from_this(),version=navigation](HRESULT result,LPCWSTR value)->HRESULT{
+            if(navigation!=version)return S_OK;
             busy=false;
             if(closed||FAILED(result)||!value)return S_OK;
             wstring state=value;
             try {
                 if(state!=last){
                     last=state;
-                    if(state.size()<32)ofstream(home/L".epic-watcher.log",ios::app)<<time(nullptr)<<" "<<hwnd<<" "<<utf8(state.c_str())<<endl;
+                    if(attention&&!needsInput(last,paymentState)){attention=false;changed=true;}
+                    if(state.size()<32)trace(utf8(state));
                 }
-                if(state!=L"\"guest\"")guests=0;
+                if(state!=L"\"guest\"")login.guests=0;
+                if(state==L"\"security\""||state==L"\"denied\""){
+                    show(state==L"\"security\""?"Epic requires a security check. Complete it in the store window.":"Epic denied access. Check the store window.");
+                    started=time(nullptr);
+                    return S_OK;
+                }
                 if(state==L"\"signed\""){
                     if(submitted||(!checking&&!auth&&time(nullptr)-started<6))return S_OK;
                     sql("INSERT OR IGNORE INTO confirmed_signins VALUES(?)",{account});
@@ -184,26 +327,52 @@ void Session::poll(){
                         finish("Epic sign-in confirmed.");
                     }else if(returns<3){
                         ++returns;
-                        checking=auth=opened=false;
+                        refreshed=false;
+                        checking=false;
+                        resetAfterLogin();
                         progress("Signed in. Checking "+field(game,"title")+"…");
                         navigate("https://store.epicgames.com"+field(game,"path")+"?lang=en-US");
-                    }else show("Epic redirected away from the game. Check the store window.");
+                    }else if(automatic)recover("Epic redirected away from the game");
+                    else show("Epic redirected away from the game. Check the store window.");
                 } else if(state==L"\"guest\""&&!submitted){
-                    if(++guests==4){
-                        if(redirected)show("Epic still shows this profile as signed out. Sign in in the store window.");
-                        else{
-                            redirected=auth=true;
-                            progress("Opening Epic sign-in…");
-                            navigate("https://www.epicgames.com/id/login?redirectUrl=https%3A%2F%2Fstore.epicgames.com%2Ffree-games%3Flang%3Den-US");
-                        }
+                    if(opened&&time(nullptr)-started<20){
+                        if(!auth&&!verifyOnly)inspectPayment();
+                        return S_OK;
                     }
+                    if(!paymentState.empty()){
+                        if(opened&&!auth&&!verifyOnly)inspectPayment();
+                        return S_OK;
+                    }
+                    auto step=login.guest();
+                    if(step==GuestStep::login){
+                        auth=true;opened=false;
+                        progress("Restoring your Epic session…");
+                        navigate("https://www.epicgames.com/id/login?redirectUrl=https%3A%2F%2Fstore.epicgames.com%2Ffree-games%3Flang%3Den-US");
+                    }else if(step==GuestStep::reload&&!game.empty()){
+                        trace("refreshing stale product session");
+                        resetAfterLogin();
+                        progress("Refreshing Epic’s sign-in on the game page…");
+                        navigate("https://store.epicgames.com"+field(game,"path")+"?lang=en-US");
+                    }else if(step!=GuestStep::wait){
+                        if(automatic){
+                            resetAfterLogin();
+                            recover();
+                        }else show("Epic still shows this profile as signed out. Sign in in the store window.");
+                    }
+                } else if(state==L"\"store-login\""){
+                    storeLoginTried=opened=true;
+                    started=time(nullptr);
+                    progress("Continuing sign-in through the game page…");
                 } else if(state==L"\"remembered\""){
+                    login.redirected=true;
                     remembered=auth=true;
+                    started=time(nullptr);
                     progress("Signing in with this profile’s saved Epic account…");
                 } else if(state==L"\"login\""){
+                    if(!auth)started=time(nullptr);
                     auth=true;
-                    show("Complete sign-in or account confirmation in Epic.");
-                } else if(state.starts_with(L"\"age")&&birth!="null"&&state!=L"\"age-manual\""){
+                    if(!automatic||time(nullptr)-started>12)show("Complete sign-in or account confirmation in Epic.");
+                } else if(state.starts_with(L"\"age")&&birth!="null"&&state!=L"\"age-manual\""&&time(nullptr)-started<35){
                     progress("Completing Epic’s age check…");
                 } else if(state.starts_with(L"\"age")){
                     show("Epic requires your date of birth. Complete the age check in this account’s store window. Claiming will resume automatically.");
@@ -212,19 +381,24 @@ void Session::poll(){
                 } else if(state==L"\"owned\"")owned();
                 else if(state==L"\"receipt\"")verify();
                 else if(state==L"\"product\""&&submitted&&!verifyOnly&&time(nullptr)-sentAt>12)verify();
-                else if(state==L"\"product\""&&verifyOnly&&time(nullptr)-started>12)
-                    show("An earlier order is unconfirmed. Check Epic’s library. No second order will be sent.");
+                else if(state==L"\"product\""&&verifyOnly&&time(nullptr)-started>12){
+                    // Epic can render the product before loading the account's entitlements.
+                    // Automatic sessions use the full verification deadline in recovery().
+                    if(!automatic)show("An earlier order is unconfirmed. Check Epic’s library. No second order will be sent.");
+                }
                 else if(state==L"\"product\""&&auth&&!submitted){
-                    auth=false;opened=false;started=time(nullptr);
-                } else if(state==L"\"product\""&&opened&&!submitted&&time(nullptr)-started>20){
+                    resetAfterLogin();
+                } else if(state==L"\"product\""&&opened&&!submitted&&paymentState.empty()&&time(nullptr)-started>20){
                     if(attempts<2)opened=false;
                     else if(paymentState.empty()&&automatic){opened=false;recover();}
                     else show("Epic did not confirm the order. Check the store window.");
                 } else if(state==L"\"opened\""||state==L"\"checkout\""){
                     if(state==L"\"opened\""){++attempts;started=time(nullptr);progress("Opening checkout…");}
+                    if(state==L"\"checkout\""&&!opened)started=time(nullptr);
                     auth=false;opened=true;
-                    inspectPayment();
                 }
+                // A dynamically inserted checkout may appear after Get and lack a matching iframe selector.
+                if(!closed&&opened&&!auth&&!verifyOnly)inspectPayment();
             } catch(exception& e){show(e.what());}
             return S_OK;
         }).Get());
@@ -235,7 +409,20 @@ void command(const Json& cmd){
     auto action=field(cmd,"action"),name=field(cmd,"account");
     changed=true;
     if(action=="ready")return;
-    if(action=="refresh"){nextCheck=0;return;}
+    if(action=="exit"){PostMessage(mainWindow,quitWatcher,0,0);return;}
+    if(action=="startup"){
+        if(!setStartup(cmd.at("enabled").get<bool>()))message="Windows could not update startup settings.";
+        return;
+    }
+    if(action=="refresh"){
+        ofstream(home/L".epic-watcher.log",ios::app)<<time(nullptr)<<" manual catalog refresh"<<endl;
+        nextCheck=0;return;
+    }
+    if(action=="show"){
+        auto job=jobs.find(name);
+        if(job!=jobs.end()&&job->second&&!job->second->closed)showDashboard(job->second->hwnd);
+        return;
+    }
     if(action=="add"){
         string country=field(cmd,"country");
         if(name.empty()||name.size()>192||!regex_match(country,regex("[A-Z]{2}")))return;
@@ -305,6 +492,18 @@ void setup(Session& s){
     }
     auto dates=sql("SELECT dob FROM age_preferences WHERE account=?",{s.account});
     s.consent=!sql("SELECT 1 FROM free_checkout_consent WHERE account=?",{s.account}).empty();
+    view->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
+        [&s,keep=s.shared_from_this()](auto*,ICoreWebView2NavigationCompletedEventArgs* args)->HRESULT{
+            if(s.closed)return S_OK;
+            COREWEBVIEW2_WEB_ERROR_STATUS error{};
+            args->get_WebErrorStatus(&error);
+            if(error==COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED)return S_OK;
+            ComPtr<ICoreWebView2NavigationCompletedEventArgs2> details;
+            s.webError=int(error);s.httpStatus=0;
+            if(SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&details))))details->get_HttpStatusCode(&s.httpStatus);
+            s.trace("navigation http="+to_string(s.httpStatus)+" error="+to_string(s.webError));
+            return S_OK;
+        }).Get(),&token);
     if(!dates.empty()&&regex_match(dates[0][0],regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")))
         s.birth=Json(dates[0][0]).dump();
     ComPtr<ICoreWebView2_4> extended;
@@ -341,7 +540,10 @@ void openView(Session& session,filesystem::path folder){
                     controller->put_IsVisible(TRUE);
                     controller->get_CoreWebView2(&session.view);
                     resize(session);
-                    try{setup(session);}catch(const exception& e){session.finish(e.what());}
+                    try{setup(session);}catch(const exception& e){
+                        if(session.automatic)session.recover("Unable to initialize the store");
+                        else session.finish(e.what());
+                    }
                     return S_OK;
                 }).Get());
             if(FAILED(result))failure();

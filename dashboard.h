@@ -23,7 +23,9 @@ dialog{background:#202922;color:#edf6ee;border:1px solid #526056;border-radius:1
 </style>
 <header><div><h1>Epic Freebie Grabber</h1><p id="poll">Checking Epic’s catalog…</p></div><button id="refresh">Check now</button></header>
 <main><aside><h2>Accounts</h2><div id="accounts"></div><button id="add">Add account</button>
-<div id="settings"><button id="login">Sign in to Epic</button><label><input id="auto" type="checkbox"> Auto-claim free games</label><p id="status"></p></div></aside>
+<div id="settings"><button id="login">Sign in to Epic</button><label><input id="auto" type="checkbox"> Auto-claim free games</label><p id="status" role="status"></p><small id="retry"></small></div>
+<label><input id="startup" type="checkbox"> Start with Windows</label>
+<small id="tray"></small><button id="exit">Exit and stop watching</button></aside>
 <div><section><h2>Free now</h2><div class="line">Mystery game<span id="timer"></span></div><div id="games"></div></section>
 <section><h2>Claimed games</h2><div id="history"></div></section></div></main>
 <dialog id="dialog"><form id="form"><h2>Add account</h2><label>Account label<input id="name" required maxlength="48" pattern=".*\\S.*"></label>
@@ -35,27 +37,34 @@ let state={}, selected='', current={};
 function send(action,extra={}){chrome.webview.postMessage({action,account:selected,...extra})}
 function node(tag,text,parent){const n=document.createElement(tag);n.textContent=text;parent.append(n);return n}
 function countdown(){
- const seconds=Math.max(0, current.next-Math.floor(Date.now()/1000));
+ const now=Math.floor(Date.now()/1000);
+ const due=state.accounts?.find(a=>a.name===selected)?.retryAt;
+ el('retry').textContent=due?(due>now?'Automatic retry in '+(due-now)+'s':'Waiting for a fresh catalog check…'):'';
+ const seconds=Math.max(0, current.next-now);
  const clock=[Math.floor(seconds/3600)%24,Math.floor(seconds/60)%60,seconds%60].map(v=>String(v).padStart(2,'0')).join(':');
  const days=Math.floor(seconds/86400);
- el('timer').textContent=current.next?(seconds?'Unlocks in '+(days?days+'d ':'')+clock:'Waiting for the reveal'):'No unlock announced';
+ el('timer').textContent=current.awaiting?'Waiting for the reveal':current.next?(seconds?'Unlocks in '+(days?days+'d ':'')+clock:'Waiting for the reveal'):'No unlock announced';
 }
 function render(){
  const accounts=state.accounts;
  if(!accounts.some(a=>a.name===selected))selected=accounts[0]?.name||'';
  const a=accounts.find(v=>v.name===selected);
  current=state.catalog[a?.country||'IN']||{};
- el('poll').textContent=state.message||'Checking Epic’s catalog…';
+ el('poll').textContent=current.status||state.message||'Checking Epic’s catalog…';
  el('accounts').replaceChildren();
  for(const item of accounts){
-  const b=node('button',item.name+'   ·   '+item.country,el('accounts'));
+  const suffix=item.attention?'Open Epic':item.busy?'Checking':item.retryAt?'Retry queued':item.auto?'Watching':'Paused';
+  const b=node('button',item.name+'   ·   '+item.country+'   ·   '+suffix,el('accounts'));
   b.className=item===a?'chosen':'';
   b.onclick=()=>{selected=item.name;render()};
  }
  el('settings').hidden=!a;
- el('login').disabled=!!a?.busy;
+ el('startup').checked=!!state.startup;
+ el('tray').textContent=state.tray?'Closing this window keeps the watcher running in the system tray.':'Closing this window stops monitoring.';
+ el('login').disabled=!!a?.busy&&!a?.attention;
+ el('login').textContent=a?.attention?'Open Epic window':'Sign in to Epic';
  el('auto').checked=!!a?.auto;
- el('status').textContent=a?.status||'';
+ el('status').textContent=!a?.auto&&!a?.busy?'Auto-claim is paused.':a?.status||'';
  countdown();
  const list=el('games'),history=el('history');
  list.replaceChildren();history.replaceChildren();
@@ -80,7 +89,9 @@ el('add').onclick=()=>el('dialog').showModal();
 el('cancel').onclick=()=>el('dialog').close();
 el('form').onsubmit=e=>{e.preventDefault();selected=el('name').value.trim();send('add',{country:el('country').value.toUpperCase()});el('dialog').close();e.target.reset()};
 el('auto').onchange=()=>send('toggle',{enabled:el('auto').checked});
-el('login').onclick=()=>send('login');
+el('login').onclick=()=>send(state.accounts.find(a=>a.name===selected)?.attention?'show':'login');
 el('refresh').onclick=()=>send('refresh');
+el('startup').onchange=()=>send('startup',{enabled:el('startup').checked});
+el('exit').onclick=()=>send('exit');
 setInterval(countdown,1000);send('ready');
 </script>)HTML";

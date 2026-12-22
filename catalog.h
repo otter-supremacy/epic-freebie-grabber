@@ -86,10 +86,17 @@ bool pending(const string& account,const string& slug,time_t now){
 }
 bool reserveOrder(const string& account,const Json& game,time_t now){
     auto end=game.at("end").get<time_t>();
-    if(now>=end)return false;
+    if(now<game.at("start").get<time_t>()||now>=end)return false;
+    if(!sql("SELECT 1 FROM claims WHERE account=? AND slug=?",{account,game.at("slug")}).empty())return false;
     sql("INSERT INTO pending_orders VALUES(?,?,?) ON CONFLICT(account,slug) DO UPDATE SET expires=excluded.expires WHERE expires<=?",
         {account,game.at("slug"),to_string(end),to_string(now)});
     return sqlite3_changes(db)==1;
+}
+// Only used when WebView2 reports that it did not dispatch the click script.
+// An absent, delayed or ambiguous response must leave the reservation intact.
+void releaseUnsent(const string& account,const Json& game){
+    sql("DELETE FROM pending_orders WHERE account=? AND slug=? AND expires=?",
+        {account,game.at("slug"),to_string(game.at("end").get<time_t>())});
 }
 void record(const string& name,const Json& game) {
     sql("BEGIN IMMEDIATE");
@@ -119,10 +126,12 @@ Json fetch(string region) {
     DWORD status=0,size=sizeof(status);
     WinHttpQueryHeaders(request.h,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&status,&size,nullptr);
     if(status!=200) throw runtime_error("Epic returned HTTP "+to_string(status));
+    auto deadline=GetTickCount64()+30000;
     string data;
     char buffer[16384];
     DWORD count;
     do {
+        if(GetTickCount64()>=deadline)throw runtime_error("Catalog download timed out");
         if(!WinHttpReadData(request.h,buffer,sizeof(buffer),&count)) throw runtime_error("Incomplete catalog");
         if(data.size()+count>16*1024*1024)throw runtime_error("Epic catalog exceeds size limit");
         data.append(buffer,count);
@@ -185,10 +194,33 @@ Json parse(const Json& elements,string region,time_t now) {
                 sql("INSERT OR IGNORE INTO mystery_slots VALUES(?,?,?,?)",{region,start,end,field(e,"id")});
             } else if(a<=now&&seen.insert(slug).second) {
                 bool mystery=vaulted||!sql("SELECT 1 FROM mystery_slots WHERE country=? AND offer_id=? AND offer_id<>'' AND CAST(strftime('%s',starts_at) AS INTEGER)=?",{region,field(e,"id"),to_string(a)}).empty();
-                games.push_back({{"title",title},{"slug",slug},{"end",b},{"mystery",mystery},
+                games.push_back({{"title",title},{"slug",slug},{"start",a},{"end",b},{"mystery",mystery},
                     {"path",string(kind=="BUNDLE"?"/bundles/":"/p/")+slug}});
             }
         }catch(const Json::exception&){++invalid;}
     }catch(const Json::exception&){++invalid;}
-    return {{"games",games},{"next",next},{"invalid",invalid}};
+    // A teaser can disappear before the replacement game reaches the catalog.
+    // Keep its scheduled time across refreshes and restarts.
+    auto slots=sql("SELECT CAST(strftime('%s',starts_at) AS INTEGER) AS t FROM mystery_slots WHERE country=? AND t BETWEEN ?+0 AND ?+0 ORDER BY t DESC",
+        {region,to_string(now-179),to_string(now+60)});
+    bool awaiting=false;
+    for(const auto& row:slots){
+        auto slot=stoll(row[0]);
+        if(slot>now){
+            if(!next||slot<next)next=slot;
+            continue;
+        }
+        awaiting=none_of(games.begin(),games.end(),[&](const Json& g){
+            return g.at("start").get<time_t>()>=slot;
+        });
+        break;
+    }
+    return {{"games",games},{"next",next},{"invalid",invalid},{"awaiting",awaiting}};
+}
+time_t catalogDeadline(const Json& data,time_t now){
+    auto due=now+(data.at("awaiting").get<bool>()?5:60);
+    auto next=data.at("next").get<time_t>();
+    if(next>now)due=min(due,next);
+    for(auto& g:data.at("games"))due=min(due,g.at("end").get<time_t>());
+    return due;
 }

@@ -8,6 +8,67 @@ const scripts=src.split('R"JS(').slice(1).map(s=>s.split(')JS"')[0]);
 const game={title:'Example',slug:'example',path:'/p/example',end:Date.now()/1000+300};
 const node=innerText=>({innerText,getClientRects:()=>[1],contains:()=>false,
   getAttribute:()=>null,querySelector:()=>null});
+test('Get waits for the product page to restore sign-in, even when the button loads first',()=>{
+  let status=null, clicks=0;
+  const nav={getAttribute:()=>status};
+  const button={...node('Get'),matches:()=>true,click:()=>clicks++};
+  const document={body:node(''),querySelector:s=>s==='egs-navigation'?nav:null,
+    querySelectorAll:s=>s.startsWith('button')?[button]:[]};
+  const location={origin:'https://store.epicgames.com',pathname:game.path};
+  const run=vm.runInNewContext(scripts[0],{document,location});
+  assert.equal(run(game,true),'wait');
+  status='false';
+  assert.equal(run(game,true),'guest');
+  assert.equal(clicks,0);
+  status='true';
+  assert.equal(run(game,false),'product');
+  assert.equal(run(game,true),'opened');
+  assert.equal(clicks,1);
+  assert.equal(run(game,false),'product');
+  assert.equal(run({...game,end:0},true),'product');
+  assert.equal(clicks,1);
+  button.innerText='In Library';
+  assert.equal(run(game,false),'owned');
+});
+test('library links require the signed-in account, matching game and unambiguous action',()=>{
+  const actions=[node('In Library'),node('In Library')];
+  const header=node(game.title);
+  const main={querySelectorAll:s=>s==='h1,h2'?[header]:actions};
+  let status='true';
+  const nav={getAttribute:()=>status};
+  const document={body:node(''),querySelector:s=>s==='egs-navigation'?nav:s==='#main-focus,main'?main:null,querySelectorAll:()=>[]};
+  const location={origin:'https://store.epicgames.com',pathname:game.path};
+  const run=vm.runInNewContext(scripts[0],{document,location});
+  assert.equal(run(game,false),'owned');
+  assert.equal(run({...game,title:'Other'},false),'product');
+  status='false';
+  assert.equal(run(game,false),'guest');
+  status='true';
+  actions.push(node('Get'));
+  assert.equal(run(game,false),'product');
+});
+test('stale sign-in can resume through Get only on the correct live product',()=>{
+  let clicks=0;
+  const nav={getAttribute:()=>'false'};
+  const button={...node('Get'),click:()=>clicks++,matches:()=>true};
+  const header=node(game.title);
+  const main={querySelectorAll:()=>[header]};
+  const document={body:node(''),querySelector:s=>s==='egs-navigation'?nav:s==='#main-focus,main'?main:null,
+    querySelectorAll:s=>s.startsWith('button')?[button]:[]};
+  const location={origin:'https://store.epicgames.com',pathname:game.path};
+  const run=vm.runInNewContext(scripts[0],{document,location});
+  assert.equal(run(game,false),'guest');
+  assert.equal(run({...game,end:0},false,null,false,true),'guest');
+  assert.equal(run({...game,title:'Other'},false,null,false,true),'guest');
+  document.body.innerText='Verify you are human';
+  assert.equal(run(game,false,null,false,true),'security');
+  document.body.innerText='Access denied';
+  assert.equal(run(game,false,null,false,true),'denied');
+  assert.equal(clicks,0);
+  document.body.innerText='';
+  assert.equal(run(game,false,null,false,true),'store-login');
+  assert.equal(clicks,1);
+});
 function freeCheckout({price='₹0.00',title=game.title,extra='',consent=true,submit=true,expired=false,hash='#/free-checkout',changed=false}={}){
   const location={origin:'https://store.epicgames.com',pathname:'/checkout',hash};
   let clicks=0;
@@ -19,6 +80,10 @@ function freeCheckout({price='₹0.00',title=game.title,extra='',consent=true,su
   const run=vm.runInNewContext(scripts[1],{location,document,getComputedStyle:()=>({visibility:'visible'})});
   return [run(expired?{...game,end:0}:game,submit,consent),clicks];
 }
+test('a security challenge pauses both checkout inspection and submission',()=>{
+  for(const submit of [true,false])
+    assert.deepEqual(freeCheckout({extra:'Verify you are human',submit}),['security',0]);
+});
 test('free checkout checks the displayed price and terms before Add to library',()=>{
   assert.deepEqual(freeCheckout({submit:false}),['ready',0]);
   assert.deepEqual(freeCheckout(),['sent',1]);

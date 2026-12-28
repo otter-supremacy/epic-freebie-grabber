@@ -2,7 +2,8 @@
 # the account database, startup settings, or any connection to Epic.
 $ErrorActionPreference = 'Stop'
 $dir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("grabber-recovery-" + [guid]::NewGuid()))
-Copy-Item -LiteralPath "$PSScriptRoot\build.ps1" -Destination $dir.FullName
+Copy-Item -LiteralPath "$PSScriptRoot\build.ps1","$PSScriptRoot\app.rc" -Destination $dir.FullName
+Copy-Item -LiteralPath "$PSScriptRoot\assets" -Destination $dir.FullName -Recurse
 $header = [IO.File]::ReadAllText("$PSScriptRoot\monitor.h")
 # Compress only the waiting periods in the isolated build.
 $header = $header.Replace('FALSE,80000)', 'FALSE,500)').Replace('Sleep(3000*', 'Sleep(50*')

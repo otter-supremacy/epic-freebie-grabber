@@ -1,4 +1,6 @@
-# Epic Freebie Grabber
+<p align="center"><img src="assets/otter.png" width="128" height="128" alt="Crowned otter holding a gamepad"></p>
+<h1 align="center">Epic Freebie Grabber</h1>
+<p align="center">Made by <strong>Otter</strong> · <a href="https://steamcommunity.com/profiles/76561198801078511">Steam profile</a></p>
 
 **Auto-claim free games on the Epic Games Store.** Track mystery game countdowns, switch between accounts and see what each one claimed, all in one Windows app.
 
@@ -31,6 +33,20 @@ cd epic-freebie-grabber
 pwsh -NoProfile -File .\build.ps1
 .\EpicWatcher.exe
 ```
+
+### Keep the watcher on the Windows drive
+
+If your source folder is on a removable drive, copy the built executable to a stable location. After building, exit any running copy and run the following commands from the project folder. They install the app for your Windows user, enable startup at sign-in and launch the tray app. Saved profiles and claim history stay under your user profile.
+
+~~~powershell
+$folder = Join-Path $env:LOCALAPPDATA 'Programs\Epic Freebie Grabber'
+New-Item -ItemType Directory -Force -Path $folder | Out-Null
+$exe = Join-Path $folder 'EpicWatcher.exe'
+Copy-Item -LiteralPath .\EpicWatcher.exe -Destination $exe -Force
+$setup = Start-Process -FilePath $exe -ArgumentList '--enable-startup' -Wait -PassThru
+if ($setup.ExitCode) { throw 'Could not enable startup' }
+Start-Process -FilePath $exe -ArgumentList '--background' -WindowStyle Hidden
+~~~
 
 ## Connect an account
 
@@ -74,6 +90,20 @@ DELETE FROM free_checkout_consent WHERE account = 'Main';
 DELETE FROM age_preferences WHERE account = 'Main';
 ```
 
+## Multiple giveaways and reminders
+
+The watcher checks each live giveaway in Epic's free games feed for the profile's country. It skips permanently free games without a timed promotion, locked mystery slots and add-ons. If a game needs an age check or its checkout details do not match, the watcher can set it aside while it checks the next game. Look for **Needs attention** on the affected game. Select **Review** when the profile is idle to reopen it.
+
+A sign-in or security check can affect an entire profile. Click a notification for a single active prompt to open the matching Epic window. A combined or outdated notification opens the dashboard. Complete the verification yourself in Epic. Other profiles can keep working. The watcher resumes when Epic confirms access.
+
+Windows plays a chime and shows a notification when the watcher needs help. Reminders repeat every five minutes until the problem clears, the offer expires or you pause auto-claim. Brief network failures retry quietly. After three consecutive failures, the watcher also alerts you about persistent loading problems. Notifications can show the profile label and game title. Windows notification and sound settings affect delivery.
+
+To test the chime and banner without starting a checkout, run the following from the installed app's folder while the watcher is running.
+
+~~~powershell
+.\EpicWatcher.exe --test-notification
+~~~
+
 ## If a claim stalls
 
 | What you see | What to do |
@@ -116,10 +146,12 @@ pwsh -NoProfile -File .\test-recovery.ps1
 | --- | --- |
 | [main.cpp](main.cpp) | Windows event loop, scheduling and profile selection |
 | [background.h](background.h) | Windows startup and system tray controls |
+| [alerts.h](alerts.h) | Windows notifications, chimes and reminder timing |
 | [monitor.h](monitor.h) and [test-recovery.ps1](test-recovery.ps1) | Crash and freeze recovery and its isolated test |
 | [catalog.h](catalog.h) | Giveaway filters, mystery slots and SQLite records |
 | [watcher.h](watcher.h) | Sign-in, retry timing and order confirmation |
 | [checkout.h](checkout.h) | Store buttons, age prompts and price checks |
 | [dashboard.h](dashboard.h) | Account settings, countdown and history |
+| [app.rc](app.rc) and [assets](assets) | Otter logo and Windows icons embedded in the executable |
 | [build.ps1](build.ps1) | Compiler flags and dependency versions |
 | [tests.h](tests.h) and [checkout.test.cjs](checkout.test.cjs) | Native and checkout tests |

@@ -38,17 +38,30 @@ void start(string name,Json game,bool visible){
 template<class Launch>
 void runQueue(time_t now,Launch launchJob){
     for(const auto& a:accounts()){
-        if(jobs[a[0]]||a[2]!="1"||requests.contains(a[1])||!catalog.contains(a[1]))continue;
+        auto active=jobs[a[0]];
+        if(a[2]!="1"||requests.contains(a[1])||!catalog.contains(a[1]))continue;
+        if(active&&!active->canPark())continue;
         for(auto& g:catalog[a[1]]["games"]){
             auto slug=field(g,"slug");
             auto key=make_pair(a[0],slug);
             if(now<g.at("start").get<time_t>()||now>=g.at("end").get<time_t>())continue;
             if(auto it=retry.find(key);it!=retry.end()&&it->second>now)continue;
             if(claimed(a[0],slug)&&(!verifyCurrent||verifiedProfiles.contains(a[0])))continue;
+            if(active){
+                // Close an unsubmitted game-specific prompt before switching.
+                // WM_DESTROY releases the profile and triggers a fresh scan.
+                auto current=field(active->game,"slug");
+                if(current==slug||alerts.issues.contains(key))continue;
+                retry[{a[0],current}]=min(active->game.at("end").get<time_t>(),now+reminderPeriod);
+                active->finish("Review needed for "+field(active->game,"title")+". Trying the next game.");
+                break;
+            }
             try{launchJob(a[0],g,false);}
             catch(const exception&){
                 retry[key]=nextAttempt(now,g.at("end").get<time_t>(),failures[key]++,false);
                 statuses[a[0]]="Unable to start the store window.";
+                if(failures[key]>=3)
+                    alerts.raise(key,field(g,"title"),statuses[a[0]],g.at("end").get<time_t>(),now);
                 changed=true;
             }
             break;
@@ -86,6 +99,7 @@ void tick(){
             ofstream(home/L".epic-watcher.log",ios::app)<<now<<" catalog "<<region
                 <<" offers="<<data["games"].size()<<" next="<<data["next"]<<" awaiting="<<data["awaiting"]<<endl;
             catalogFailures.erase(region);
+            alerts.issues.erase({"",region});
             regionDue[region]=catalogDeadline(data,now);
             tm local{};
             localtime_s(&local,&now);
@@ -97,7 +111,10 @@ void tick(){
             data["status"]=message;
             catalog[region]=move(data);
         }catch(exception& e){
-            auto delay=string(e.what()).ends_with("HTTP 429")?120:min(60,10<<min(3u,catalogFailures[region]++));
+            auto count=++catalogFailures[region];
+            auto delay=string(e.what()).ends_with("HTTP 429")?120:min(60,10<<min(3u,count-1));
+            if(count>=3)alerts.raise({"",region},"Epic catalog ("+region+")",
+                "Unable to load giveaways. Retrying automatically.",numeric_limits<time_t>::max(),now);
             regionDue[region]=now+delay;
             ofstream(home/L".epic-watcher.log",ios::app)<<now<<" catalog "<<region<<" unavailable; retry in "<<delay<<"s"<<endl;
             message=region+" catalog unavailable. Retrying in "+to_string(delay)+" seconds.";
@@ -110,8 +127,11 @@ void tick(){
     }
     if(scan)runQueue(now,start);
     for(auto& [name,job]:jobs)if(job)job->poll();
+    auto previous=alerts.issues.size();
+    notifyUser(alerts.due(now));
+    if(previous!=alerts.issues.size())changed=true;
     if(changed)render();
-    auto wake=nextCheck;
+    auto wake=alerts.deadline(nextCheck);
     for(auto& [key,when]:retry)if(when>now)wake=min(wake,when);
     bool active=!requests.empty()||any_of(jobs.begin(),jobs.end(),[](auto& p){return p.second!=nullptr;});
     SetTimer(mainWindow,1,active?750:UINT(clamp<time_t>(wake-now,1,60)*1000),nullptr);
@@ -124,7 +144,20 @@ LRESULT CALLBACK dispatch(HWND hwnd,UINT event,WPARAM w,LPARAM l){
     if(hwnd==mainWindow&&event==explorerStarted&&explorerStarted){addTray(hwnd);return 0;}
     switch(event){
     case trayEvent:
-        if(hwnd==mainWindow)trayInput(hwnd,l);
+        if(hwnd==mainWindow){
+            if(l==NIN_BALLOONUSERCLICK){
+                for(const auto& [name,job]:jobs){
+                    if(job&&!job->closed&&job->attention&&alerts.pointsTo({name,field(job->game,"slug")},time(nullptr))){
+                        showDashboard(job->hwnd);
+                        return 0;
+                    }
+                }
+            }
+            trayInput(hwnd,l);
+        }
+        return 0;
+    case testNotification:
+        if(hwnd==mainWindow)notifyUser({"Notification test. No action needed."},true);
         return 0;
     case quitWatcher:
         if(hwnd==mainWindow){markStopping();DestroyWindow(hwnd);}
@@ -187,6 +220,14 @@ LRESULT CALLBACK dispatch(HWND hwnd,UINT event,WPARAM w,LPARAM l){
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR arg,int){
     try{
         if(wstring(arg)==L"--self-test")return selfTest();
+        if(wstring(arg)==L"--test-notification"){
+            auto existing=FindWindowW(windowClass,L"Epic Freebie Grabber");
+            return existing&&PostMessageW(existing,testNotification,0,0)?0:1;
+        }
+        if(wstring(arg)==L"--exit"){
+            auto existing=FindWindowW(windowClass,L"Epic Freebie Grabber");
+            return !existing||PostMessageW(existing,quitWatcher,0,0)?0:1;
+        }
         if(wstring(arg)==L"--enable-startup")return setStartup(true)&&startsWithWindows()?0:1;
         const wstring mode=arg;
         verifyCurrent=mode==L"--verify-current"||mode==L"--worker-verify";
@@ -220,6 +261,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR arg,int){
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         WNDCLASSW cls{};
         cls.hInstance=instance;cls.lpszClassName=windowClass;cls.lpfnWndProc=dispatch;
+        cls.hIcon=otterIcon(GetSystemMetrics(SM_CXICON));
         cls.hCursor=LoadCursor(nullptr,IDC_ARROW);
         RegisterClassW(&cls);
         mainWindow=CreateWindowW(windowClass,L"Epic Freebie Grabber",WS_OVERLAPPEDWINDOW,

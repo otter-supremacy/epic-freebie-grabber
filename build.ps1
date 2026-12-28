@@ -26,5 +26,8 @@ $headers = "$inc\c\Include\10.0.28000.0"
 $env:INCLUDE = "$vc\include;$headers\ucrt;$headers\um;$headers\shared;$headers\winrt;$wv\build\native\include;$env:TEMP"
 $env:LIB = "$vc\lib\x64;$libs\c\um\x64;$libs\c\ucrt\x64;$wv\build\native\x64"
 $env:Path = "$vc\bin\Hostx64\x64;$inc\c\bin\10.0.28000.0\x64;$env:Path"
-cl.exe /nologo /std:c++20 /EHsc /utf-8 /MT /O1 /Fo"$env:TEMP\epic-watcher.obj" /FeEpicWatcher.exe main.cpp /link /SUBSYSTEM:WINDOWS WebView2LoaderStatic.lib winsqlite3.lib user32.lib ole32.lib shell32.lib shlwapi.lib version.lib winhttp.lib bcrypt.lib advapi32.lib
+$res = Join-Path $env:TEMP 'epic-watcher.res'
+rc.exe /nologo /fo $res app.rc
+if ($LASTEXITCODE) { throw "Could not embed the app icon" }
+cl.exe /nologo /std:c++20 /EHsc /utf-8 /MT /O1 /Fo"$env:TEMP\epic-watcher.obj" /FeEpicWatcher.exe main.cpp $res /link /SUBSYSTEM:WINDOWS WebView2LoaderStatic.lib winsqlite3.lib user32.lib ole32.lib shell32.lib shlwapi.lib version.lib winhttp.lib bcrypt.lib advapi32.lib crypt32.lib
 if ($LASTEXITCODE) { throw "Build failed" }

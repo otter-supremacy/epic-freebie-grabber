@@ -3,8 +3,8 @@
 const char* productScript=R"JS(
 (g,allowGet,dob,allowRemembered,storeSignIn=false)=>{
  if(['https://store.epicgames.com','https://www.epicgames.com'].includes(location.origin)){
-   const prompt=(document.body?.innerText||'').slice(0,700);
-   if(/verify (?:that )?you(?: are|'re) human|checking your browser|security verification|please complete the captcha/i.test(prompt)
+   const prompt=(document.body?.innerText||'').slice(0,1000).replace(/\s+/g,' ');
+   if(/verify (?:that )?you(?: are|'re) human|checking your browser|security verification|please complete (?:a security check|the security check|the captcha)|i['’]m not a robot/i.test(prompt)
       ||/^just a moment/i.test(document.title||''))return 'security';
    if(/^(access denied|request blocked|you have been blocked|sorry, you have been blocked)/i.test(prompt.trim()))return 'denied';
  }
@@ -71,29 +71,30 @@ const char* productScript=R"JS(
  const main=document.querySelector('#main-focus,main');
  const matchesTitle=main&&[...main.querySelectorAll('h1,h2')].some(h=>clean(h.innerText)===clean(g.title));
  const caption=b=>clean(b.innerText||b.getAttribute('aria-label')||'');
- // A library link can replace the purchase button when the account already owns the game.
- if(signed&&matchesTitle){
-   const actions=[...main.querySelectorAll('[data-testid="purchase-cta-button"]')].filter(n=>n.getClientRects().length);
-   if(actions.some(n=>caption(n)==='in library'))
-     return actions.every(n=>caption(n)==='in library')?'owned':'product';
- }
- const buttons=[...document.querySelectorAll('button[data-testid="purchase-cta-button"],#main-focus button,main button')]
-   .filter(b=>b.getClientRects().length&&(matchesTitle||b.matches('[data-testid="purchase-cta-button"]'))&&['get','in library'].includes(caption(b)));
- const label=buttons.length?caption(buttons[0]):'';
- if(buttons.length===1&&label==='in library')return 'owned';
+ // Some pages repeat the same offer in a sticky sidebar and an edition card.
+ // Prefer the explicit product action. Without it, require an exact title and
+ // agreement between all visible purchase actions. Click at most one Get.
+ const primarySelector='[data-testid="purchase-cta-button"]';
+ const visible=n=>n.getClientRects().length&&n.getAttribute('aria-hidden')!=='true';
+ const primary=[...document.querySelectorAll('button[data-testid="purchase-cta-button"],a[data-testid="purchase-cta-button"],[role="button"][data-testid="purchase-cta-button"]')]
+   .filter(n=>n.matches(primarySelector)&&visible(n));
+ const actions=primary.length?primary:matchesTitle?[...main.querySelectorAll('button,a,[role="button"]')]
+   .filter(n=>visible(n)&&['get','in library','buy now','pre-purchase','pre-order'].includes(caption(n))):[];
+ if(signed&&actions.length&&actions.every(n=>caption(n)==='in library'))return 'owned';
  if(!allowGet&&/thanks for your order/i.test(document.body?.innerText||''))return 'receipt';
  if(document.querySelector('#webPurchaseContainer iframe,iframe[src*="/purchase"],iframe[src*="/checkout"],iframe[title="Checkout"]'))return 'checkout';
  // After a confirmed session and one reload, let Epic's own Get flow restore
  // sign-in if the product header still says Guest. This never submits an order.
- const available=buttons.length===1&&label==='get'&&!buttons[0].disabled&&
-   buttons[0].getAttribute('aria-disabled')!=='true'&&Date.now()<g.end*1000;
+ const get=actions.length&&actions.every(n=>caption(n)==='get')&&
+   actions.find(n=>!n.disabled&&n.getAttribute('aria-disabled')!=='true');
+ const available=get&&Date.now()<g.end*1000;
  if(storeSignIn&&guest&&available&&matchesTitle){
-   buttons[0].click();return 'store-login';
+   get.click();return 'store-login';
  }
  if(guest)return 'guest';
  if(!signed)return 'wait';
  if(allowGet&&available){
-   buttons[0].click();return 'opened';
+   get.click();return 'opened';
  }
  return 'product';
 }
@@ -107,7 +108,7 @@ const char* paymentScript=R"JS(
  const clean=s=>s.replace(/\s+/g,' ').trim().toLowerCase();
  const nodes=[...document.querySelectorAll('h1,h2,h3,h4,h5,div,p,span,td,th,strong')].filter(visible);
  const text=n=>clean(n.innerText);
- if(/verify (?:that )?you(?: are|'re) human|security verification|please complete the captcha/i.test(document.body?.innerText||''))return 'security';
+ if(/verify (?:that )?you(?: are|'re) human|checking your browser|security verification|please complete (?:a security check|the security check|the captcha)|i['’]m not a robot/i.test((document.body?.innerText||'').replace(/\s+/g,' ')))return 'security';
  if(/confirm your account/i.test(document.body?.innerText||''))return 'confirm';
  if(nodes.some(n=>/^thanks for your order!?$/.test(text(n))))return 'receipt';
  const zero=/^(?:free|(?:[a-z]{3}\s*)?(?:us\$|ca\$|au\$|r\$|[$₹€£¥₩₽₺₴₫₱₪]|rp|rs\.?|zł)?\s*0(?:[.,]0{1,2})?\s*(?:[a-z]{3}|[$₹€£¥₩₽₺₴₫₱₪]|zł)?)$/i;

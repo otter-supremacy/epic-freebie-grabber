@@ -1,6 +1,7 @@
 #pragma once
 #include "dashboard.h"
 #include "checkout.h"
+#include "alerts.h"
 
 enum class GuestStep {wait, login, reload, retry};
 struct StoreLogin {
@@ -21,6 +22,7 @@ bool needsInput(const wstring& page,const wstring& payment){
         page==L"\"login\""||page.starts_with(L"\"age")||
         payment==L"\"check-terms\""||payment==L"\"confirm\""||payment==L"\"security\"";
 }
+bool changed=true;
 struct Session : enable_shared_from_this<Session> {
     string account;
     Json game;
@@ -49,6 +51,25 @@ struct Session : enable_shared_from_this<Session> {
     }
     time_t sentAt=0,scriptStarted=0;
     bool attention=false;
+    bool canPark()const{
+        // A security/identity prompt, an unknown gate or a possible order stays
+        // on the original profile. Only unsubmitted game-specific prompts yield.
+        if(!attention||!automatic||closed||game.empty()||submitted||verifyOnly||
+           auth||checking||httpStatus>=400||webError)return false;
+        if(last.starts_with(L"\"age"))return !opened&&paymentState.empty();
+        if(needsInput(last,paymentState))return false;
+        return opened&&(paymentState==L"\"check-price\""||paymentState==L"\"check-title\""||
+                       paymentState==L"\"check-total\"");
+    }
+    void raiseAlert(const string& reason){
+        if(automatic&&!game.empty())
+            alerts.raise({account,field(game,"slug")},field(game,"title"),reason,
+                         game.at("end").get<time_t>(),time(nullptr));
+    }
+    void resolved(){
+        if(alerts.issues.erase({account,field(game,"slug")})||attention)changed=true;
+        attention=false;
+    }
     Recovery recovery(time_t now)const{
         if(!automatic&&game.empty())return Recovery::wait;
         if(needsInput(last,paymentState))return Recovery::wait;
@@ -130,7 +151,6 @@ time_t nextAttempt(time_t now,time_t end,unsigned count,bool throttled){
 Json catalog=Json::object();
 string message="Checking Epic’s catalog…";
 time_t nextCheck=0;
-bool changed=true;
 vector<Row> accounts(){
     return sql("SELECT name,country,EXISTS(SELECT 1 FROM automatic_claims WHERE account=name) FROM accounts ORDER BY name");
 }
@@ -152,7 +172,10 @@ void render(){
         time_t due=0;
         if(!job&&a[2]=="1")for(auto& [key,when]:retry)
             if(key.first==a[0]&&when>time(nullptr)&&(!due||when<due))due=when;
-        profiles.push_back({{"name",a[0]},{"country",a[1]},{"auto",a[2]=="1"},{"claims",history},
+        Json issues=Json::object();
+        for(auto& [key,i]:alerts.issues)
+            if(key.first==a[0])issues[key.second]=i.reason;
+        profiles.push_back({{"issues",issues},{"name",a[0]},{"country",a[1]},{"auto",a[2]=="1"},{"claims",history},
             {"retryAt",due},{"attention",job&&job->attention},
             {"status",status},{"busy",job!=nullptr},{"job",job?field(job->game,"slug"):""}});
     }
@@ -166,7 +189,11 @@ void Session::progress(string reason){
 }
 void Session::show(string reason){
     if(closed)return;
-    if(!attention){attention=true;changed=true;}
+    if(!attention){
+        attention=true;changed=true;
+        if(IsIconic(hwnd))ShowWindow(hwnd,SW_RESTORE);
+    }
+    raiseAlert(reason);
     if(statuses[account]!=reason){statuses[account]=reason;changed=true;}
     if(!IsWindowVisible(hwnd))ShowWindow(hwnd,SW_SHOW);
 }
@@ -174,7 +201,7 @@ void Session::finish(string reason){
     if(closed)return;
     statuses[account]=reason;
     closed=true;
-    PostMessage(hwnd,WM_CLOSE,0,0);
+    if(hwnd)PostMessage(hwnd,WM_CLOSE,0,0);
     changed=true;
 }
 void Session::recover(string reason){
@@ -189,6 +216,7 @@ void Session::recover(string reason){
     retry[key]=due;
     if(submitted||verifyOnly)reason="Waiting for Epic to confirm library ownership";
     else if(reason.empty())reason=loadReason();
+    if(failures[key]>=3)raiseAlert(reason);
     trace(reason+"; retry in "+to_string(due-now)+"s");
     finish(reason+".");
 }
@@ -207,6 +235,7 @@ void Session::verify(){
 void Session::owned(){
     try {
         record(account,game);
+        resolved();
         if(verifyCurrent)verifiedProfiles.insert(account);
         const auto key=make_pair(account,field(game,"slug"));
         retry.erase(key);failures.erase(key);
@@ -221,6 +250,7 @@ void Session::inspectPayment(){
         frame->ExecuteScript(source.c_str(),Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
             [this,frame,keep=shared_from_this()](HRESULT hr,LPCWSTR value)->HRESULT{
                 if(closed||FAILED(hr)||!value||!opened||auth||verifyOnly||
+                   last==L"\"security\""||last==L"\"denied\""||
                    find(frames.begin(),frames.end(),frame)==frames.end())return S_OK;
                 wstring state=value;
                 if(state!=L"\"wait\""&&state!=L"null"&&state!=paymentState&&state.size()<32){
@@ -230,7 +260,8 @@ void Session::inspectPayment(){
                 if(state==L"\"confirm\"")show("Confirm your account in Epic to continue checkout.");
                 if(state==L"\"security\"")show("Complete Epic’s security check to continue checkout.");
                 if(state==L"\"check-terms\"")show("Review the terms in Epic. Automatic confirmation is paused.");
-                if(state==L"\"receipt\""){verify();return S_OK;}
+                if(state==L"\"receipt\""){resolved();verify();return S_OK;}
+                if(state==L"\"ready\"")resolved();
                 if(state==L"\"ready\""&&!submitted&&!verifyOnly&&opened&&!auth&&time(nullptr)<game.at("end").get<time_t>()){
                     try{
                         if(automatic&&sql("SELECT 1 FROM automatic_claims WHERE account=?",{account}).empty()){
@@ -310,7 +341,9 @@ void Session::poll(){
             try {
                 if(state!=last){
                     last=state;
-                    if(attention&&!needsInput(last,paymentState)){attention=false;changed=true;}
+                    // Loading a blank page is not confirmation that a challenge cleared.
+                    if(attention&&paymentState.empty()&&(state==L"\"signed\""||state==L"\"owned\""||
+                       state==L"\"opened\""||state==L"\"product\""))resolved();
                     if(state.size()<32)trace(utf8(state));
                 }
                 if(state!=L"\"guest\"")login.guests=0;
@@ -440,6 +473,7 @@ void command(const Json& cmd){
     for(auto& a:accounts())if(a[0]==name){
         if(action=="toggle"){
             sql(cmd.value("enabled",false)?"INSERT OR IGNORE INTO automatic_claims VALUES(?)":"DELETE FROM automatic_claims WHERE account=?",{name});
+            if(!cmd.value("enabled",false))alerts.clearProfile(name);
             if(auto job=jobs[name];!cmd.value("enabled",false)&&job&&job->automatic&&!job->submitted)
                 job->finish("Auto-claim paused.");
             if(cmd.value("enabled",false)){
@@ -467,7 +501,14 @@ void setup(Session& s){
             [](auto*,ICoreWebView2NavigationStartingEventArgs* args)->HRESULT{
                 LPWSTR uri=nullptr;
                 args->get_Uri(&uri);
-                if(!uri||(!wstring(uri).starts_with(L"data:text/html")&&wstring(uri)!=L"about:blank"))args->put_Cancel(TRUE);
+                wstring_view target=uri?uri:L"";
+                if(!target.starts_with(L"data:text/html")&&target!=L"about:blank"){
+                    args->put_Cancel(TRUE);
+                    BOOL clicked=FALSE;
+                    args->get_IsUserInitiated(&clicked);
+                    if(clicked&&target==steamProfile)
+                        ShellExecuteW(mainWindow,L"open",steamProfile,nullptr,nullptr,SW_SHOWNORMAL);
+                }
                 CoTaskMemFree(uri);
                 return S_OK;
             }).Get(),&token);
@@ -487,7 +528,7 @@ void setup(Session& s){
                 }
                 return S_OK;
             }).Get(),&token);
-        view->NavigateToString(dashboard);
+        view->NavigateToString(dashboardHtml().c_str());
         return;
     }
     auto dates=sql("SELECT dob FROM age_preferences WHERE account=?",{s.account});

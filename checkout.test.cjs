@@ -30,8 +30,24 @@ test('Get waits for the product page to restore sign-in, even when the button lo
   button.innerText='In Library';
   assert.equal(run(game,false),'owned');
 });
+test('a single main offer takes precedence over unrelated edition controls',()=>{
+  let clicks=0;
+  const nav={getAttribute:()=>'true'};
+  const cta={...node('Get'),matches:()=>true,click:()=>clicks++};
+  const main={querySelectorAll:s=>s==='h1,h2'?[node(game.title)]:[node('Buy Now'),cta]};
+  const document={body:node(''),querySelector:s=>s==='egs-navigation'?nav:s==='#main-focus,main'?main:null,
+    querySelectorAll:()=>[cta]};
+  const location={origin:'https://store.epicgames.com',pathname:game.path};
+  const run=vm.runInNewContext(scripts[0],{document,location});
+  assert.equal(run(game,true),'opened');
+  cta.innerText='In Library';
+  assert.equal(run(game,false),'owned');
+  assert.equal(clicks,1);
+});
 test('library links require the signed-in account, matching game and unambiguous action',()=>{
-  const actions=[node('In Library'),node('In Library')];
+  let clicks=0;
+  const action=(label)=>({...node(label),click:()=>clicks++});
+  const actions=[action('In Library'),action('In Library')];
   const header=node(game.title);
   const main={querySelectorAll:s=>s==='h1,h2'?[header]:actions};
   let status='true';
@@ -44,8 +60,18 @@ test('library links require the signed-in account, matching game and unambiguous
   status='false';
   assert.equal(run(game,false),'guest');
   status='true';
-  actions.push(node('Get'));
+  actions.push(action('Get'));
   assert.equal(run(game,false),'product');
+  assert.equal(run(game,true),'product');
+  actions.splice(0,2,action('Buy Now'));
+  assert.equal(run(game,true),'product');
+  actions.splice(0,1,action('Get'));
+  assert.equal(run(game,false),'product');
+  assert.equal(run({...game,title:'Other'},true),'product');
+  assert.equal(run({...game,end:0},true),'product');
+  assert.equal(clicks,0);
+  assert.equal(run(game,true),'opened');
+  assert.equal(clicks,1);
 });
 test('stale sign-in can resume through Get only on the correct live product',()=>{
   let clicks=0;
@@ -80,6 +106,31 @@ function freeCheckout({price='₹0.00',title=game.title,extra='',consent=true,su
   const run=vm.runInNewContext(scripts[1],{location,document,getComputedStyle:()=>({visibility:'visible'})});
   return [run(expired?{...game,end:0}:game,submit,consent),clicks];
 }
+test('Epic security checks stop product actions even when the checkbox is in another frame',()=>{
+  const location={origin:'https://store.epicgames.com',pathname:game.path};
+  let clicks=0;
+  const cta={...node('Get'),matches:()=>true,click:()=>clicks++};
+  const nav={getAttribute:()=>'true'};
+  const document={body:node(''),querySelector:s=>s==='egs-navigation'?nav:null,querySelectorAll:()=>[cta]};
+  const run=vm.runInNewContext(scripts[0],{document,location});
+  for(const prompt of ['One more step\nPlease complete a security check to continue',
+     'Please complete the security\ncheck to continue','Verify you are human','I’m not a robot']){
+    document.body.innerText=prompt;
+    assert.equal(run(game,true),'security');
+    assert.deepEqual(freeCheckout({extra:prompt}),['security',0]);
+  }
+  assert.equal(clicks,0);
+  document.body.innerText='One more step';
+  assert.equal(run(game,false),'product');
+  assert.equal(run(game,true),'opened');
+  assert.equal(clicks,1);
+  location.origin='https://www.epicgames.com';
+  location.pathname='/id/login';
+  document.body.innerText='Please complete a security check to continue';
+  assert.equal(run(game,true),'security');
+  document.body.innerText='';
+  assert.equal(run(game,true),'login');
+});
 test('a security challenge pauses both checkout inspection and submission',()=>{
   for(const submit of [true,false])
     assert.deepEqual(freeCheckout({extra:'Verify you are human',submit}),['security',0]);

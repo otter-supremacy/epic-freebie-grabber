@@ -8,6 +8,75 @@ const scripts=src.split('R"JS(').slice(1).map(s=>s.split(')JS"')[0]);
 const game={title:'Example',slug:'example',path:'/p/example',end:Date.now()/1000+300};
 const node=innerText=>({innerText,getClientRects:()=>[1],contains:()=>false,
   getAttribute:()=>null,querySelector:()=>null});
+const store='https://store.epicgames.com';
+const card=(slug,title,price='Free',kind='Base Game')=>({
+  href:new URL(slug,store+'/p/').href,innerText:title,
+  closest:()=>node([title,kind,title,price].join('\n'))
+});
+function browse(cards,{offset=0,login='true',prompt='',query='',next=true,sort='ASC'}={}){
+  const location=new URL(store+'/browse?category=Game&sortBy=currentPrice&sortDir='+sort+query);
+  const document={readyState:'complete',body:node(prompt),
+    querySelector:s=>s==='egs-navigation'?{getAttribute:()=>login}:null,
+    querySelectorAll:s=>s.startsWith('main a')?cards:next?[{href:store+'/browse?start='+(offset+40)}]:[]};
+  const run=vm.runInNewContext(scripts[0],{document,location,URL,URLSearchParams});
+  return JSON.parse(JSON.stringify(run({catalogGame:true,path:'/browse',offset,slug:'@free-catalog'},false)));
+}
+test('browse pages require a signed-in, sorted, matching page and respect security prompts',()=>{
+  const rows=[card('one','One')];
+  assert.equal(browse(rows,{login:'false'}),'guest');
+  assert.equal(browse(rows,{prompt:'Verify you are human'}),'security');
+  assert.equal(browse(rows,{offset:40}),'wait');
+  assert.equal(browse(rows,{sort:'DESC'}),'wait');
+  assert.equal(browse(rows,{query:'&start=40'}),'wait');
+  assert.equal(browse([]),'wait');
+  assert.deepEqual(browse(rows,{offset:40,query:'&start=40',next:false}),
+    {offset:40,items:[{slug:'one',title:'One'}],more:false});
+});
+test('only free base games are queued even if Epic drops the price filter',()=>{
+  const rows=[card('one','One'),card('one','One'),card('two','Two','Free To Play'),
+    card('demo','One Demo'),card('test','Trial'),card('dlc','Extras','Free','Add-On'),
+    card('sub','Subscription','Free with subscription'),card('paid','Former giveaway','₹99.00'),
+    card('https://example.org/p/fake','Fake'),card('missing','Unpriced','')];
+  assert.deepEqual(browse(rows),{offset:0,items:[{slug:'one',title:'One'},{slug:'two',title:'Two'}],more:true});
+  assert.deepEqual(browse([card('paid','Two','$5.00')]),{offset:0,items:[],more:false});
+  assert.deepEqual(browse([card('one','One','In Library')]),{offset:0,items:[],more:true});
+});
+test('catalog products need a matching heading and a fresh free price before Get',()=>{
+  let clicks=0;
+  const cta={...node('Get'),matches:()=>true,click:()=>clicks++};
+  const main={...node('Example\n$1.00'),querySelectorAll:()=>[node('Example')]};
+  const document={body:node(''),querySelector:s=>s==='egs-navigation'?{getAttribute:()=>'true'}:s==='#main-focus,main'?main:null,
+    querySelectorAll:s=>s.startsWith('button')?[cta]:[]};
+  const run=vm.runInNewContext(scripts[0],{document,location:new URL(store+game.path)});
+  const offer={...game,catalogGame:true};
+  assert.equal(run(offer,true),'unavailable');
+  main.innerText='Example\nFree';
+  assert.equal(run({...offer,title:'Different'},true),'unavailable');
+  cta.innerText='Buy Now';
+  assert.equal(run(offer,true),'unavailable');
+  cta.innerText='Get';
+  assert.equal(clicks,0);
+  assert.equal(run(offer,true),'opened');
+  assert.equal(clicks,1);
+  cta.innerText='In Library';
+  assert.equal(run(offer,false),'owned');
+});
+test('a profile mismatch stops Get and a new sign-in needs confirmation without a reliable id',()=>{
+  let clicks=0,id='b'.repeat(32);
+  const nav={getAttribute:k=>k==='isloggedin'?'true':id};
+  const button={...node('Get'),matches:()=>true,click:()=>clicks++};
+  const document={body:node(''),querySelector:s=>s==='egs-navigation'?nav:null,
+    querySelectorAll:s=>s.startsWith('button')?[button]:[]};
+  const run=vm.runInNewContext(scripts[0],{document,location:new URL(store+game.path)});
+  const bound={...game,checkIdentity:true,identity:'a'.repeat(32)};
+  assert.equal(run(bound,true).identity,id);
+  id='';
+  assert.equal(run({...bound,identity:'',confirmSession:true},true),'identity-needed');
+  assert.equal(clicks,0);
+  id=bound.identity;
+  assert.equal(run(bound,true),'opened');
+  assert.equal(clicks,1);
+});
 test('Get waits for the product page to restore sign-in, even when the button loads first',()=>{
   let status=null, clicks=0;
   const nav={getAttribute:()=>status};
@@ -146,7 +215,7 @@ function checkout({amount='₹0.00',title=game.title,extra=[],expired=false,subm
   const button={...node('Place Order'),click:()=>clicks++};
   const nodes=['Order Summary',title,'Total '+amount,...extra].map(node);
   const location={origin,pathname:'/purchase'};
-  const document={body:node(''),querySelectorAll:s=>s==='button'?[button]:nodes};
+  const document={body:node(nodes.map(n=>n.innerText).join('\n')),querySelectorAll:s=>s==='button'?[button]:nodes};
   const check=vm.runInNewContext(scripts[1],{location,document,getComputedStyle:()=>({visibility:'visible'})});
   return [check(expired?{...game,end:0}:game,submit),clicks];
 }
@@ -156,6 +225,8 @@ test('only submits a validated free offer',()=>{
     assert.deepEqual(checkout({amount}),['sent',1]);
 });
 test('stops on paid, ambiguous, expired or unrelated orders',()=>{
+  for(const extra of ['Subscription renews monthly','Item ₹10.00','Additional terms','Example'])
+    assert.equal(checkout({extra:[extra]})[1],0);
   for(const options of [{amount:'₹1.00'},{amount:''},{extra:['You Pay ₹25']},{extra:['Total ₹0']},
     {expired:true},{title:'Other'},{origin:'https://example.com'}])
     assert.equal(checkout(options)[1],0);
@@ -183,9 +254,15 @@ test('only chooses a single remembered profile, once',()=>{
   const check=vm.runInNewContext(scripts[0],{document,location});
   assert.equal(check(game,false,null,true),'remembered');
   assert.equal(check(game,false,null,false),'login');
+  const profile={...game,checkIdentity:true,identity:'b'.repeat(32)};
+  assert.equal(check(profile,false,null,true).identity,'a'.repeat(32));
+  assert.equal(clicks,1);
+  profile.identity='a'.repeat(32);
+  assert.equal(check(profile,false,null,true).remembered,profile.identity);
+  assert.equal(clicks,2);
   choices.push(account);
   assert.equal(check(game,false,null,true),'login');
-  assert.equal(clicks,1);
+  assert.equal(clicks,2);
 });
 test('requires a matching date before continuing and avoids double submission',()=>{
   const location={origin:'https://store.epicgames.com',pathname:game.path};

@@ -1,3 +1,4 @@
+param([string]$OutputDirectory=$PSScriptRoot)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
@@ -29,5 +30,5 @@ $env:Path = "$vc\bin\Hostx64\x64;$inc\c\bin\10.0.28000.0\x64;$env:Path"
 $res = Join-Path $env:TEMP 'epic-watcher.res'
 rc.exe /nologo /fo $res app.rc
 if ($LASTEXITCODE) { throw "Could not embed the app icon" }
-cl.exe /nologo /std:c++20 /EHsc /utf-8 /MT /O1 /Fo"$env:TEMP\epic-watcher.obj" /FeEpicWatcher.exe main.cpp $res /link /SUBSYSTEM:WINDOWS WebView2LoaderStatic.lib winsqlite3.lib user32.lib ole32.lib shell32.lib shlwapi.lib version.lib winhttp.lib bcrypt.lib advapi32.lib crypt32.lib
+cl.exe /nologo /std:c++20 /EHsc /utf-8 /MT /O1 /Fo"$env:TEMP\epic-watcher.obj" /Fe"$OutputDirectory\EpicWatcher.exe" main.cpp $res /link /SUBSYSTEM:WINDOWS WebView2LoaderStatic.lib winsqlite3.lib user32.lib ole32.lib shell32.lib shlwapi.lib version.lib winhttp.lib bcrypt.lib advapi32.lib crypt32.lib
 if ($LASTEXITCODE) { throw "Build failed" }

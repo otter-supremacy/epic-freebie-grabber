@@ -13,6 +13,10 @@ void start(string name,Json game,bool visible){
     if(jobs[name])return;
     if(!game.empty()&&game.at("end").get<time_t>()<=time(nullptr))return;
     bool verify=!game.empty()&&(claimed(name,field(game,"slug"))||pending(name,field(game,"slug"),time(nullptr)));
+    if(!game.empty()&&!isScan(game)){
+        rememberJob(name,game,verify?"pending":"checking",time(nullptr));
+        activity(name,field(game,"slug"),verify?"Checking ownership":"Checking eligibility");
+    }
     auto key=profileKey(name);
     auto path=home/L".epic-giveaway-profiles"/key;
     auto hwnd=CreateWindowW(windowClass,wide("Epic Store | "+name).c_str(),WS_OVERLAPPEDWINDOW,
@@ -40,13 +44,60 @@ void runQueue(time_t now,Launch launchJob){
     for(const auto& a:accounts()){
         auto active=jobs[a[0]];
         if(a[2]!="1"||requests.contains(a[1])||!catalog.contains(a[1]))continue;
-        if(active&&!active->canPark())continue;
-        for(auto& g:catalog[a[1]]["games"]){
+        bool yieldScan=active&&active->automatic&&fromBrowse(active->game)&&!active->closed&&
+            !active->attention&&!active->auth&&!active->opened&&!active->submitted&&!active->verifyOnly&&
+            !active->busy&&!needsInput(active->last,active->paymentState);
+        if(active&&!active->canPark()&&!yieldScan)continue;
+        auto opts=preferences(a[0]);
+        auto candidates=catalog[a[1]]["games"];
+        stable_sort(candidates.begin(),candidates.end(),[&](const Json& x,const Json& y){
+            if(x["end"]!=y["end"])return x["end"]<y["end"];
+            return failures[{a[0],field(x,"slug")}]<failures[{a[0],field(y,"slug")}];
+        });
+        bool preview=previewing.contains(a[0]);
+        // Feed entries can disappear after checkout. Reuse saved offers only for
+        // ownership checks with an outstanding reservation and a live deadline.
+        for(auto& row:sql("SELECT j.game FROM jobs_v2 j JOIN pending_orders p ON p.account=j.profile AND p.slug=j.slug WHERE j.profile=? AND j.ends>? AND p.expires>? ORDER BY j.ends",
+                          {a[0],to_string(now),to_string(now)})){
+            auto saved=Json::parse(row[0]);
+            if(!saved.is_object()||!saved.contains("path"))continue;
+            if(none_of(candidates.begin(),candidates.end(),[&](const Json& x){return x["slug"]==saved["slug"];}))
+                candidates.push_back(saved);
+        }
+        if((preview||(a[3]=="1"&&!opts.value("paused",false)))&&!catalog[a[1]].contains("error")&&!yieldScan){
+            auto& pass=libraries[a[0]];
+            if(pass.refresh&&pass.refresh<=now&&!active)pass=FreeGameScan{};
+            if(pass.pace<=now&&(preview||!atLimit(a[0],opts,now))){
+                set<string> timed;
+                for(auto& g:candidates)timed.insert(field(g,"slug"));
+                Json later=Json::array();
+                if(!preview)for(auto& g:pass.queue){
+                    auto slug=field(g,"slug");
+                    if(timed.contains(slug))continue;
+                    if(failures[{a[0],slug}])later.push_back(g);
+                    else candidates.push_back(g);
+                }
+                if(!pass.complete){
+                    auto page=pass.page(now);
+                    page["includeSamples"]=opts.value("samples",false);
+                    candidates.push_back(page);
+                }
+                for(auto& g:later)candidates.push_back(g);
+            }
+        }
+        for(auto& g:candidates){
             auto slug=field(g,"slug");
             auto key=make_pair(a[0],slug);
             if(now<g.at("start").get<time_t>()||now>=g.at("end").get<time_t>())continue;
             if(auto it=retry.find(key);it!=retry.end()&&it->second>now)continue;
             if(claimed(a[0],slug)&&(!verifyCurrent||verifiedProfiles.contains(a[0])))continue;
+            if(!exclusion(a[0],g,opts).empty()&&!pending(a[0],slug,now))continue;
+            if(yieldScan&&fromBrowse(g))continue;
+            if(active&&yieldScan){
+                checkpoint(a[0]);
+                active->finish("Pausing catalog scan for a timed giveaway.");
+                break;
+            }
             if(active){
                 // Close an unsubmitted game-specific prompt before switching.
                 // WM_DESTROY releases the profile and triggers a fresh scan.
@@ -56,6 +107,7 @@ void runQueue(time_t now,Launch launchJob){
                 active->finish("Review needed for "+field(active->game,"title")+". Trying the next game.");
                 break;
             }
+            if(fromBrowse(g))libraries[a[0]].pace=now+betweenTitles;
             try{launchJob(a[0],g,false);}
             catch(const exception&){
                 retry[key]=nextAttempt(now,g.at("end").get<time_t>(),failures[key]++,false);
@@ -70,9 +122,13 @@ void runQueue(time_t now,Launch launchJob){
 }
 map<string,time_t> regionDue;
 map<string,unsigned> catalogFailures;
+time_t pendingDeadline=0;
 void tick(){
     auto now=time(nullptr);
-    bool scan=changed||now>=nextCheck;
+    bool scan=changed||now>=nextCheck||(pendingDeadline&&now>=pendingDeadline);
+    for(auto& [name,pass]:libraries){
+        if(pass.pace&&now>=pass.pace){pass.pace=0;scan=true;}
+    }
     for(auto it=retry.begin();it!=retry.end();){
         if(it->second<=now){it=retry.erase(it);scan=true;changed=true;}
         else ++it;
@@ -109,6 +165,18 @@ void tick(){
                 "  ·  Waiting for Epic to publish the game. Checking every 5 seconds.":"  ·  Watching every minute");
             if(data.at("invalid")!=0)message+="  ·  Skipped malformed offers";
             data["status"]=message;
+            data["checked"]=now;
+            for(auto& a:accounts())if(a[1]==region&&a[2]=="1"){
+                auto opts=preferences(a[0]);
+                for(auto& g:data["games"]){
+                    auto slug=field(g,"slug");
+                    if(claimed(a[0],slug)||!exclusion(a[0],g,opts).empty())continue;
+                    sql("INSERT OR IGNORE INTO jobs_v2 VALUES(?,?,?,?,?,'queued',0,0,?,'')",
+                        {a[0],slug,g["start"].dump(),g["end"].dump(),g.dump(),to_string(now)});
+                    if(g["end"].get<time_t>()-now<=3600)
+                        alerts.raise({a[0],slug},field(g,"title"),"Giveaway ends within an hour",g["end"],now);
+                }
+            }
             catalog[region]=move(data);
         }catch(exception& e){
             auto count=++catalogFailures[region];
@@ -125,13 +193,34 @@ void tick(){
         scan=true;
         changed=true;
     }
-    if(scan)runQueue(now,start);
+    if(scan){
+        for(auto& r:sql("SELECT o.profile,o.slug,j.game FROM orders_v2 o JOIN jobs_v2 j ON o.profile=j.profile AND o.slug=j.slug JOIN automatic_claims a ON a.account=o.profile WHERE o.created<=? AND j.ends>?",{to_string(now-900),to_string(now)})){
+            auto game=Json::parse(r[2]);
+            alerts.raise({r[0],r[1]},field(game,"title"),"Waiting 15 minutes or more for Epic to confirm ownership.",game.at("end"),now);
+        }
+        sql("UPDATE jobs_v2 SET state=CASE WHEN state='queued' THEN 'missed' ELSE 'failed' END,reason='Offer expired',updated=? WHERE ends<=? AND state IN ('checking','retry','queued') AND NOT EXISTS(SELECT 1 FROM pending_orders WHERE account=profile AND pending_orders.slug=jobs_v2.slug)",{to_string(now),to_string(now)});
+        if(!filesystem::exists(appFolder()/L"upgrade.pending"))runQueue(now,start);
+    }
     for(auto& [name,job]:jobs)if(job)job->poll();
+    for(auto& [title,profiles]:successes){
+        string line=title+" claimed by ";
+        for(size_t i=0;i<profiles.size();++i)line+=(i?", ":"")+profiles[i];
+        notifyUser({line},false,true);
+    }
+    successes.clear();
     auto previous=alerts.issues.size();
     notifyUser(alerts.due(now));
     if(previous!=alerts.issues.size())changed=true;
+    if(now>=nextUpdate){
+        nextUpdate=now+12*3600;
+        if(filesystem::exists(appFolder()/L"Update.exe"))launchManager(false);
+    }
     if(changed)render();
     auto wake=alerts.deadline(nextCheck);
+    pendingDeadline=0;
+    for(auto& r:sql("SELECT min(created+900) FROM orders_v2 WHERE created>?",{to_string(now-900)}))
+        if(!r[0].empty()){pendingDeadline=stoll(r[0]);wake=min(wake,pendingDeadline);}
+    for(auto& [name,pass]:libraries)if(pass.pace>now)wake=min(wake,pass.pace);
     for(auto& [key,when]:retry)if(when>now)wake=min(wake,when);
     bool active=!requests.empty()||any_of(jobs.begin(),jobs.end(),[](auto& p){return p.second!=nullptr;});
     SetTimer(mainWindow,1,active?750:UINT(clamp<time_t>(wake-now,1,60)*1000),nullptr);
@@ -148,7 +237,7 @@ LRESULT CALLBACK dispatch(HWND hwnd,UINT event,WPARAM w,LPARAM l){
             if(l==NIN_BALLOONUSERCLICK){
                 for(const auto& [name,job]:jobs){
                     if(job&&!job->closed&&job->attention&&alerts.pointsTo({name,field(job->game,"slug")},time(nullptr))){
-                        showDashboard(job->hwnd);
+                        showDashboard(job->identityHold?mainWindow:job->hwnd);
                         return 0;
                     }
                 }
@@ -159,6 +248,18 @@ LRESULT CALLBACK dispatch(HWND hwnd,UINT event,WPARAM w,LPARAM l){
     case testNotification:
         if(hwnd==mainWindow)notifyUser({"Notification test. No action needed."},true);
         return 0;
+    case requestUpgrade:{
+        if(hwnd!=mainWindow||!requests.empty()||catalog.empty())return 0;
+        for(auto& [name,job]:jobs)if(job)return 0;
+        for(auto& [region,data]:catalog.items()){
+            if(data.contains("error")||data.value("awaiting",false))return 0;
+            auto next=data.value("next",time_t(0));
+            if(next&&next<time(nullptr)+300)return 0;
+        }
+        KillTimer(hwnd,1);
+        PostMessage(hwnd,quitWatcher,0,0);
+        return 1;
+    }
     case quitWatcher:
         if(hwnd==mainWindow){markStopping();DestroyWindow(hwnd);}
         return 0;
@@ -175,6 +276,7 @@ LRESULT CALLBACK dispatch(HWND hwnd,UINT event,WPARAM w,LPARAM l){
     case WM_TIMECHANGE:
     case WM_POWERBROADCAST:
         if(hwnd==mainWindow&&(event==WM_TIMECHANGE||w==PBT_APMRESUMEAUTOMATIC||w==PBT_APMRESUMESUSPEND)){
+            ofstream(home/L".epic-watcher.log",ios::app)<<time(nullptr)<<" wake or clock change"<<endl;
             nextCheck=0;
             SetTimer(mainWindow,1,100,nullptr);
         }
@@ -185,6 +287,8 @@ LRESULT CALLBACK dispatch(HWND hwnd,UINT event,WPARAM w,LPARAM l){
         try{
             tick();
             if(heartbeat)SetEvent(heartbeat);
+            if(filesystem::exists(appFolder()/L"upgrade.pending")&&dashboardReady)
+                ofstream(appFolder()/L"upgrade.ready")<<"ready";
         }catch(exception& e){
             message=e.what();changed=true;
             ofstream(home/L".epic-watcher.log",ios::app)<<time(nullptr)<<" scheduler error; checking again"<<endl;
@@ -199,6 +303,14 @@ LRESULT CALLBACK dispatch(HWND hwnd,UINT event,WPARAM w,LPARAM l){
             PostQuitMessage(s.closed?1:0);return 0;
         }
         if(!s.closed){
+            if(s.identityHold){
+                try{
+                    sql("DELETE FROM confirmed_signins WHERE account=?",{s.account});
+                    sql("DELETE FROM automatic_claims WHERE account=?",{s.account});
+                }catch(const exception&){message="Unable to persist the account pause.";}
+                identityWarnings.erase(s.account);
+                alerts.clearProfile(s.account);
+            }
             s.trace("window closed before confirmation");
             if(s.automatic&&!s.game.empty()){
                 auto key=make_pair(s.account,field(s.game,"slug"));
@@ -231,12 +343,16 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR arg,int){
         if(wstring(arg)==L"--enable-startup")return setStartup(true)&&startsWithWindows()?0:1;
         const wstring mode=arg;
         verifyCurrent=mode==L"--verify-current"||mode==L"--worker-verify";
-        bool background=mode==L"--background"||mode==L"--worker-tray";
+        bool background=mode==L"--background"||mode==L"--worker-tray"||mode==L"--candidate";
+        if((mode.empty()||mode==L"--background")&&filesystem::exists(appFolder()/L"upgrade.pending")){
+            launchManager(false,true);
+            return 0;
+        }
         const bool worker=mode==L"--worker"||mode==L"--worker-tray"||mode==L"--worker-verify";
         if(worker){
             heartbeat=workerEvent(GetCurrentProcessId(),L".pulse",false);
             normalExit=workerEvent(GetCurrentProcessId(),L".exit",true);
-        }else if(mode!=L"--check"){
+        }else if(mode!=L"--check"&&mode!=L"--probe"){
             if(auto existing=FindWindowW(windowClass,L"Epic Freebie Grabber")){
                 if(!background)showDashboard(existing);
                 return 0;
@@ -244,6 +360,24 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR arg,int){
             return supervise(background,verifyCurrent);
         }
         initDatabase();
+        setAlertOptions();
+        restoreQueue(time(nullptr));
+        if(mode==L"--probe"){
+            for(auto& a:accounts()){
+                profileData(a[0]);
+                catalog[a[1]]={{"games",Json::array()}};
+            }
+            runQueue(time(nullptr),[](const string&,const Json&,bool){});
+            bool healthy=sql("PRAGMA quick_check").front().front()=="ok"&&!dashboardHtml().empty();
+            sqlite3_close(db);
+            return healthy?0:1;
+        }
+        error_code logError;
+        auto logPath=home/L".epic-watcher.log";
+        if(filesystem::file_size(logPath,logError)>2*1024*1024&&!logError){
+            auto prior=home/L".epic-watcher.previous.log";
+            MoveFileExW(logPath.c_str(),prior.c_str(),MOVEFILE_REPLACE_EXISTING);
+        }
         if(wstring(arg)==L"--check"){
             auto data=parse(fetch("IN"),"IN",time(nullptr));
             for(auto& a:accounts())data["existingProfiles"].push_back(filesystem::exists(home/L".epic-giveaway-profiles"/profileKey(a[0])/L"EBWebView"));
@@ -287,6 +421,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR arg,int){
         CoUninitialize();
         return int(msg.wParam);
     }catch(exception& e){
+        if(wstring(arg)==L"--probe")return 1;
         MessageBoxW(nullptr,wide(e.what()).c_str(),L"Epic Freebie Grabber",MB_OK|MB_ICONERROR);
         return 1;
     }

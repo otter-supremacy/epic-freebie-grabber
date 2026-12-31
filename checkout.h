@@ -26,9 +26,13 @@ const char* productScript=R"JS(
  if(signed&&g.checkIdentity){
    const account=nav?.shadowRoot?.querySelector('[data-account-id]')||document.querySelector('egs-navigation [data-account-id]');
    const id=nav?.getAttribute('data-account-id')||account?.getAttribute('data-account-id')||'';
-   if(/^[a-f0-9]{32}$/i.test(id)){
-     if(g.identity!==id.toLowerCase())return {identity:id.toLowerCase()};
-   }else if(g.confirmSession||(g.identity&&!g.sessionMatched))return 'identity-needed';
+   // A signed-in storefront can omit its account ID. Use this profile's
+   // isolated session unless Epic supplies conflicting identity evidence.
+   const current=/^[a-f0-9]{32}$/i.test(id)?id.toLowerCase():'';
+   const remembered=g.rememberedId||'';
+   if(current&&remembered&&current!==remembered)return 'account-mismatch';
+   const observed=current||remembered;
+   if(observed&&observed!==g.identity)return {identity:observed};
  }
  if(!g.slug||path!==g.path)return signed?'signed':guest?'guest':'wait';
  if(g.catalogGame&&g.path==='/browse'){

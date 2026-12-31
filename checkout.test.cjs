@@ -61,7 +61,7 @@ test('catalog products need a matching heading and a fresh free price before Get
   cta.innerText='In Library';
   assert.equal(run(offer,false),'owned');
 });
-test('a profile mismatch stops Get and a new sign-in needs confirmation without a reliable id',()=>{
+test('continue signed-in profiles without a prompt and stop conflicting accounts before Get',()=>{
   let clicks=0,id='b'.repeat(32);
   const nav={getAttribute:k=>k==='isloggedin'?'true':id};
   const button={...node('Get'),matches:()=>true,click:()=>clicks++};
@@ -71,11 +71,15 @@ test('a profile mismatch stops Get and a new sign-in needs confirmation without 
   const bound={...game,checkIdentity:true,identity:'a'.repeat(32)};
   assert.equal(run(bound,true).identity,id);
   id='';
-  assert.equal(run({...bound,identity:'',confirmSession:true},true),'identity-needed');
+  assert.equal(run({...bound,identity:'',rememberedId:bound.identity},true).identity,bound.identity);
   assert.equal(clicks,0);
-  id=bound.identity;
+  assert.equal(run({...bound,identity:''},true),'opened');
   assert.equal(run(bound,true),'opened');
-  assert.equal(clicks,1);
+  id=bound.identity;
+  assert.equal(run({...bound,rememberedId:'b'.repeat(32)},true),'account-mismatch');
+  assert.equal(clicks,2);
+  assert.equal(run(bound,true),'opened');
+  assert.equal(clicks,3);
 });
 test('Get waits for the product page to restore sign-in, even when the button loads first',()=>{
   let status=null, clicks=0;

@@ -6,20 +6,43 @@
 
 Mystery games are easy to miss. You see a countdown, close the store, and by the time you check again the next game has taken its place. Leave the watcher running and it checks the catalog when the timer runs out. Once Epic lists the game as free, the watcher opens its store page, checks the price at checkout and looks for **In Library** before recording the claim.
 
-[Download the Windows release](https://github.com/otter-supremacy/epic-freebie-grabber/releases/latest) · [Release notes](https://github.com/otter-supremacy/epic-freebie-grabber/releases/tag/v2.0.0)
+[Download v2.0.1 for Windows](https://github.com/otter-supremacy/epic-freebie-grabber/releases/download/v2.0.1/EpicFreebieGrabber-2.0.1.zip) · [Release notes](https://github.com/otter-supremacy/epic-freebie-grabber/releases/tag/v2.0.1) · [Troubleshooting](#if-a-claim-stalls)
 
-![Dashboard showing example profiles and a timed giveaway](docs/dashboard.png)
+![Overview with two profiles, a revealed PAYDAY 3 giveaway and a mystery game countdown](docs/dashboard.png)
 
-The screenshot uses sample profiles and a simulated giveaway.
+Screenshots show the v2.0.1 interface with sample profiles, a simulated countdown and example claim history.
 
-## Version 2.0
+## What changed in 2.0.1
 
-1. Extract the Windows release ZIP and run `pwsh -NoProfile -File .\Install.ps1` in that folder. The installer verifies the package and saves a backup before switching startup to the per-user installation.
-2. Use **Profiles** to add accounts. **Games** contains each profile's optional catalog scan, preview, exclusions, genre filters, daily limit and checkout consent. Timed games bypass genres and daily limits. Explicit title exclusions still apply.
-3. Check **Activity** for pending orders and retries. **Library** includes older verified ownership. **Analytics** uses new confirmed orders and known local prices. Use **Export CSV** to save records from all profiles.
-4. Use **Settings** to adjust reminder intervals and quiet hours. During quiet hours a timed game that requires action in its final hour can still sound. An account prompt pauses that profile until you confirm the sign-in or create a separate profile.
+Once Epic reports a signed-in session, the watcher continues automatically. You no longer need to click **This is [profile]** when the store omits the account ID. In that case the watcher trusts the session saved for the selected profile.
 
-Installed builds check stable GitHub releases and apply verified updates when idle. The installer and updater check a signed release manifest. Rollback restores the previous build. Keep the release signing key on the publisher's Windows account. For a release, run `package.ps1 -Stage <build-folder> -Version <version>` with that key, then upload the ZIP, `EpicWatcher.exe` and `release.txt` to the same stable release.
+If Epic supplies conflicting account IDs, the watcher pauses that profile and offers to create a separate one. Other profiles can keep claiming. Epic may still ask you to sign in, approve two-factor authentication or complete a security check.
+
+## Install on Windows
+
+1. Install PowerShell 7 and the Microsoft Edge WebView2 Runtime on 64-bit Windows if you need them.
+2. Download **EpicFreebieGrabber-2.0.1.zip** and extract it to a new folder. Let any active checkout finish.
+3. Open PowerShell in the extracted folder and run `pwsh -NoProfile -File .\Install.ps1`. The installer verifies the release manifest, saves a backup and creates a desktop shortcut.
+4. Open **Profiles** to sign in. If an older version paused your profile, turn **Auto-claim free games** back on. Review checkout consent under **Games**.
+
+Installed copies check GitHub for stable releases and apply verified updates while idle. **Settings** includes release notes, a manual update check and rollback when a previous build is available.
+
+## Explore the dashboard
+
+Select any screenshot to see the full-size view.
+
+| Profiles | Games |
+| --- | --- |
+| [![Profile sign-in and auto-claim controls](docs/profiles.png)](docs/profiles.png) | [![Catalog preview, filters and checkout consent](docs/games.png)](docs/games.png) |
+| Manage each sign-in and pause individual profiles. | Preview catalog titles or set per-profile exclusions, genres and daily limits. |
+| **Library** | **Analytics** |
+| [![Searchable ownership history](docs/library.png)](docs/library.png) | [![Monthly chart and account comparison](docs/analytics.png)](docs/analytics.png) |
+| Search one profile or all profiles, including older ownership records. | Compare unique titles with all account claims. Export records to CSV. |
+| **Activity** | **Settings** |
+| [![Pending orders and recent activity](docs/activity.png)](docs/activity.png) | [![Quiet hours, reminders and stable updates](docs/settings.png)](docs/settings.png) |
+| Check pending orders, retries and confirmed claims. | Configure startup, quiet hours, reminders and updates. |
+
+**How value is calculated.** If two profiles claim the same ₹2,000 game, the unique value is ₹2,000 and the combined value is ₹4,000. The dashboard keeps currencies separate and shows how many claims have recorded prices. Previously owned games stay in the library. Only confirmed watcher claims contribute to these estimates.
 
 ## What happens at a giveaway
 
@@ -61,6 +84,8 @@ Start-Process -FilePath $exe -ArgumentList '--background' -WindowStyle Hidden
 
 ## Connect an account
 
+![Add a profile using a local name and Epic Store country](docs/add-account.png)
+
 1. Select **Profiles** and **Add profile**. Give the profile a unique local label, such as `Main`.
 2. Enter the two-letter country code for that Epic account. The field defaults to `IN`. Change it if your store uses a different country.
 3. Select **Save and sign in**. Sign in directly on Epic's page in the window that opens.
@@ -71,8 +96,6 @@ Start-Process -FilePath $exe -ArgumentList '--background' -WindowStyle Hidden
 **Exit and stop watching** stops the app until the next launch. To keep it from opening at your next Windows sign-in, clear **Start with Windows** first. The PC must be awake and online to claim a game. The watcher checks again when Windows resumes from sleep.
 
 Task Manager normally shows two `EpicWatcher.exe` processes. One runs the watcher. The other checks that the watcher is responding. If the watcher crashes or misses three 80-second checks in a row, the monitor restarts it in the tray. After three restarts, the monitor stops trying unless the watcher has run for at least 15 minutes between failures. Choosing **Exit and stop watching** stops both processes.
-
-
 
 ## When Epic asks for confirmation
 
@@ -106,20 +129,20 @@ DELETE FROM age_preferences WHERE account = 'Main';
 By default, the watcher only claims limited-time giveaways. You can also include free-to-play games. This can add hundreds of titles to a profile's library.
 
 1. Select a profile and make sure **Auto-claim free games** is on.
-2. Under **Games**, check **Claim all free games**. The setting applies to that profile only.
+2. Under **Games**, use **Preview next catalog page** to inspect the first batch. Check **Claim all free games** to start. The setting applies to that profile only.
 3. Check the counts below the box to see how many games the watcher found, queued or skipped. Clear the box to stop new catalog claims. This leaves timed giveaways enabled and keeps games already added to your library.
 
-Timed giveaways get priority. The watcher looks for base games marked **Free** or **Free to Play** and filters out listings labeled as demos, trials, prologues or add-ons. It checks each game page and checkout before submitting an order. Games that only offer a download or launch button are skipped. The watcher never installs games.
+Timed giveaways take priority over catalog scans. They bypass genre filters and daily limits. Explicit exclusions still apply. Genre rules depend on the information Epic supplies. Demos and trials are off by default. You can opt into eligible free add-ons when the watcher can verify base game ownership. It checks each game page and checkout before submitting an order. Games that only offer a download or launch button are skipped. The watcher never installs games.
 
 Catalog checks start at least 20 seconds apart per profile. After the last page, the next scan is scheduled for 24 hours later. Restarting the app restores a recent checkpoint and preserves the profile's history and pending orders.
 
 ## Multiple giveaways and reminders
 
-The watcher checks each live giveaway in Epic's free games feed for the profile's country. It skips locked mystery slots and add-ons. If a game needs an age check or its checkout details do not match, the watcher can set it aside while it checks the next game. Look for **Needs attention** on the affected giveaway. Select **Review** when the profile is idle to reopen it.
+The watcher checks each live giveaway in Epic's free games feed for the profile's country. It skips locked mystery slots. If a game needs an age check or its checkout details do not match, the watcher can set it aside while it checks the next game. Check **Activity** for the next attempt or select **Open Epic** on an active prompt.
 
 A sign-in or security check can affect an entire profile. Click a notification for a single active prompt to open the matching Epic window. A combined or outdated notification opens the dashboard. Complete the verification yourself in Epic. Other profiles can keep working. The watcher resumes when Epic confirms access.
 
-Windows plays a chime and shows a notification when the watcher needs help. By default, reminders repeat every five minutes until the problem clears, the offer expires or you pause auto-claim. Brief network failures retry quietly. After three consecutive failures, the watcher also alerts you about persistent loading problems. Notifications can show the profile label and game title. Windows notification and sound settings affect delivery.
+Windows plays a chime and shows a notification when the watcher needs help. During quiet hours, only a timed giveaway that needs your intervention with less than an hour left can sound. By default, reminders repeat every five minutes until the problem clears, the offer expires or you pause auto-claim. Brief network failures retry quietly. After three consecutive failures, the watcher also alerts you about persistent loading problems. Notifications can show the profile label and game title. Windows notification and sound settings affect delivery.
 
 To test the chime and banner without starting a checkout, run the following from the installed app's folder while the watcher is running.
 
@@ -131,6 +154,7 @@ To test the chime and banner without starting a checkout, run the following from
 
 | What you see | What to do |
 | --- | --- |
+| Different Epic account detected | Check which account is signed in. Use **Separate profile** for a different account or sign back into the original one. |
 | No unlock announced | Epic hasn't supplied a usable mystery game timer. The watcher keeps polling. |
 | Sign-in, CAPTCHA or two-factor prompt | Open the Epic window for that profile and complete the prompt. The watcher resumes when Epic clears it. |
 | Catalog unavailable | The watcher retries after 10, 20, 40 and then 60 seconds. If Epic rate-limits the catalog, it waits two minutes. |
@@ -163,10 +187,20 @@ node --test .\checkout.test.cjs
 pwsh -NoProfile -File .\test-recovery.ps1
 ```
 
+The dashboard test requires Python, Playwright and Chrome. The package test uses a staged Windows release and a disposable database.
+
+```powershell
+python .\test-dashboard.py
+pwsh -NoProfile -File .\test-package.ps1 -Stage <release-folder>
+```
+
 ## Source guide
 
 | File | Where to look |
 | --- | --- |
+| [storage.h](storage.h) | Profile rules, saved queues, analytics and activity |
+| [distribution.h](distribution.h) | CSV export and update controls |
+| [Install.ps1](Install.ps1), [Update.cs](Update.cs) and [package.ps1](package.ps1) | Installation, manifest verification, release packaging and rollback |
 | [main.cpp](main.cpp) | Windows event loop, scheduling and profile selection |
 | [background.h](background.h) | Windows startup and system tray controls |
 | [alerts.h](alerts.h) | Windows notifications, chimes and reminder timing |

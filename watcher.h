@@ -32,7 +32,7 @@ struct Session : enable_shared_from_this<Session> {
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> view;
     vector<ComPtr<ICoreWebView2Frame2>> frames;
-    bool identityHold=false,confirmSession=false,inspecting=false,sessionConfirmed=false;
+    bool identityHold=false,inspecting=false;
     string identity,rememberedId;
     bool busy=false, opened=false, submitted=false, auth=false, closed=false;
     bool checking=true, remembered=false;
@@ -410,9 +410,8 @@ void Session::poll(){
     if(busy||!view)return;
     auto input=game;
     input["checkIdentity"]=true;
-    input["identity"]=identity.empty()?rememberedId:identity;
-    input["confirmSession"]=confirmSession;
-    input["sessionMatched"]=sessionConfirmed||(!identity.empty()&&rememberedId==identity);
+    input["identity"]=identity;
+    input["rememberedId"]=rememberedId;
     bool trustedAge=false;
     if(last.starts_with(L"\"age")&&!submitted&&!game.empty()&&!verifyOnly){
         LPWSTR uri=nullptr;
@@ -433,21 +432,18 @@ void Session::poll(){
             try {
                 if(state.starts_with(L"{\"remembered\":")){
                     rememberedId=field(Json::parse(utf8(state)),"remembered");
-                    confirmSession=identity.empty()||rememberedId!=identity;
                     state=L"\"remembered\"";
                 }
-                if(state==L"\"identity-needed\""||state.starts_with(L"{\"identity\":")){
+                if(state==L"\"account-mismatch\""||state.starts_with(L"{\"identity\":")){
                     auto id=state.starts_with(L"{")?field(Json::parse(utf8(state)),"identity"):"";
-                    if(!id.empty()&&identity.empty()&&!confirmSession){
-                        identity=id;
-                        sessionConfirmed=true;
+                    if(!id.empty()&&identity.empty()){
                         auto opts=preferences(account);opts["identity"]=id;saveOptions(account,opts);
+                        identity=id;
                         return S_OK;
                     }
-                    if(!id.empty()&&identity.empty())rememberedId=id;
                     identityHold=true;
-                    identityWarnings[account]=id.empty()||identity.empty()?"Confirm the signed-in account":"Different Epic account detected";
-                    trace("profile confirmation required");
+                    identityWarnings[account]="Different Epic account detected";
+                    trace("profile identity mismatch");
                     activity(account,field(game,"slug"),identityWarnings[account]);
                     show(identityWarnings[account]+". Check the account in Epic, then choose a profile on the dashboard.");
                     showDashboard(mainWindow);
@@ -531,8 +527,6 @@ void Session::poll(){
                     started=time(nullptr);
                     progress("Signing in with this profile’s saved Epic account…");
                 } else if(state==L"\"login\""){
-                    sessionConfirmed=false;
-                    confirmSession=rememberedId.empty()||rememberedId!=identity;
                     if(!auth)started=time(nullptr);
                     auth=true;
                     if(!automatic||time(nullptr)-started>12)show("Complete sign-in or account confirmation in Epic.");
@@ -625,28 +619,13 @@ void command(const Json& cmd){
             auto job=jobs[name];
             if(opts["paused"]==true&&job&&fromBrowse(job->game)&&!job->sentAt&&!job->submitted&&!job->attention&&!job->verifyOnly&&!job->opened)
                 job->finish("Catalog paused.");
-        }else if(action=="confirmProfile"||action=="separate"){
+        }else if(action=="separate"){
             auto j=jobs[name];
             if(!j||!j->identityHold)return;
-            if(action=="confirmProfile"&&identityWarnings[name]=="Confirm the signed-in account"){
-                j->confirmSession=false;
-                j->sessionConfirmed=true;
-                if(!j->rememberedId.empty()){
-                    auto opts=preferences(name);
-                    opts["identity"]=j->rememberedId;
-                    saveOptions(name,opts);
-                    j->identity=j->rememberedId;
-                }
-                j->identityHold=false;
-                j->resolved();
-                j->started=time(nullptr);
-                j->progress("Checking the confirmed account…");
-            }else{
-                sql("DELETE FROM automatic_claims WHERE account=?",{name});
-                sql("DELETE FROM confirmed_signins WHERE account=?",{name});
-                j->resolved();
-                j->finish("Sign in to the original account to resume.");
-            }
+            sql("DELETE FROM automatic_claims WHERE account=?",{name});
+            sql("DELETE FROM confirmed_signins WHERE account=?",{name});
+            j->resolved();
+            j->finish("Sign in to the original account to resume.");
             identityWarnings.erase(name);
         }else if(action=="rules"){
             auto opts=preferences(name);
@@ -752,7 +731,6 @@ void setup(Session& s){
         return;
     }
     s.identity=field(preferences(s.account),"identity");
-    s.confirmSession=s.game.empty()||sql("SELECT 1 FROM confirmed_signins WHERE account=?",{s.account}).empty();
     auto dates=sql("SELECT dob FROM age_preferences WHERE account=?",{s.account});
     s.consent=!sql("SELECT 1 FROM free_checkout_consent WHERE account=?",{s.account}).empty();
     view->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(

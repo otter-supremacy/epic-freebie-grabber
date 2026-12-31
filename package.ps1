@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
-    [version]$Version='2.0.0',
+    [version]$Version='2.0.1',
     [switch]$InitializePublisher
 )
 $ErrorActionPreference='Stop'

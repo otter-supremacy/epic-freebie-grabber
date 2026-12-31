@@ -26,7 +26,7 @@ label{display:block;margin:13px 0}label>input:not([type=checkbox]),label>textare
 @media(max-width:600px){body{display:block}aside{height:auto;position:static;padding:10px}.brand{padding:0}nav{display:flex;overflow:auto}nav button{width:auto}aside footer{display:none}}
 </style>
 <aside><div class="brand"><img src="data:image/png;base64,OTTER_PNG" alt=""><div>Epic Freebie<br><span>Grabber</span></div></div>
-<nav></nav><footer><small id="tray"></small><p><a href="OTTER_STEAM">Made by Otter ↗</a></p><small>Version 2.0.0</small></footer></aside>
+<nav></nav><footer><small id="tray"></small><p><a href="OTTER_STEAM">Made by Otter ↗</a></p><small>Version 2.0.1</small></footer></aside>
 <main><header><div><h1 id="title"></h1><small id="poll"></small></div><div class="tools"><select id="profile" aria-label="Active profile"></select><button id="refresh" class="primary">Check now</button></div></header>
 <p id="hint" role="status"></p><div id="content"></div></main>
 <dialog id="addDialog"><form id="form"><h2>Add a separate profile</h2><label>Profile name<input id="name" required maxlength="48" pattern=".*\S.*"></label>
@@ -87,7 +87,6 @@ function attention(a){
  node(p,'p',a.status);const tools=box(p,'tools');
  button(tools,'Open Epic',()=>send('show',{account:a.name}));
  if(a.identityWarning){
-  if(a.identityWarning.startsWith('Confirm'))button(tools,'This is '+a.name,()=>send('confirmProfile',{account:a.name}));
   button(tools,'Separate profile',()=>{send('separate',{account:a.name});add()});
   button(tools,'Pause profile',()=>send('separate',{account:a.name}));
  }
